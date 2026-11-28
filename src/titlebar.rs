@@ -1,12 +1,20 @@
 use freya::prelude::*;
 
-use crate::{APP_NAME, state::AppState, theme::DARK};
+use crate::{
+    APP_NAME,
+    state::AppState,
+    theme::{DARK, ThemeMode},
+};
 
 const TITLEBAR_ICON: &[u8] = include_bytes!("../assets/icon.png");
 const ICON_MIN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M1 5h8" stroke="#ebebf5" stroke-width="1" fill="none"/></svg>"##;
 const ICON_MAX: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" stroke="#ebebf5" stroke-width="1" fill="none"/></svg>"##;
 const ICON_RESTORE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M3 3V1.5h5.5V7H7" stroke="#ebebf5" stroke-width="1" fill="none"/><rect x="1.5" y="3" width="5.5" height="5.5" stroke="#ebebf5" stroke-width="1" fill="none"/></svg>"##;
 const ICON_CLOSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="#ebebf5" stroke-width="1" fill="none"/></svg>"##;
+const LIGHT_ICON_MIN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M1 5h8" stroke="#20222b" stroke-width="1" fill="none"/></svg>"##;
+const LIGHT_ICON_MAX: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" stroke="#20222b" stroke-width="1" fill="none"/></svg>"##;
+const LIGHT_ICON_RESTORE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M3 3V1.5h5.5V7H7" stroke="#20222b" stroke-width="1" fill="none"/><rect x="1.5" y="3" width="5.5" height="5.5" stroke="#20222b" stroke-width="1" fill="none"/></svg>"##;
+const LIGHT_ICON_CLOSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="#20222b" stroke-width="1" fill="none"/></svg>"##;
 
 #[derive(PartialEq)]
 pub struct Titlebar {
@@ -15,7 +23,9 @@ pub struct Titlebar {
 
 impl Component for Titlebar {
     fn render(&self) -> impl IntoElement {
-        let minimize_to_tray = self.state.settings.read().minimize_to_tray_on_close;
+        let settings = self.state.settings.read();
+        let minimize_to_tray = settings.minimize_to_tray_on_close;
+        let light_mode = matches!(settings.theme, ThemeMode::Light);
         rect()
             .horizontal()
             .content(Content::Flex)
@@ -37,9 +47,9 @@ impl Component for Titlebar {
                     .width(Size::flex(1.))
                     .height(Size::fill()),
             )
-            .child(WinButton(WinAction::Minimize, minimize_to_tray))
-            .child(WinButton(WinAction::Maximize, minimize_to_tray))
-            .child(WinButton(WinAction::Close, minimize_to_tray))
+            .child(WinButton(WinAction::Minimize, minimize_to_tray, light_mode))
+            .child(WinButton(WinAction::Maximize, minimize_to_tray, light_mode))
+            .child(WinButton(WinAction::Close, minimize_to_tray, light_mode))
     }
 }
 
@@ -51,7 +61,7 @@ enum WinAction {
 }
 
 #[derive(PartialEq)]
-struct WinButton(WinAction, bool);
+struct WinButton(WinAction, bool, bool);
 
 impl Component for WinButton {
     fn render(&self) -> impl IntoElement {
@@ -59,17 +69,24 @@ impl Component for WinButton {
         let mut maximized = use_state(|| false);
         let action = self.0;
         let minimize_to_tray = self.1;
+        let light_mode = self.2;
 
-        let bg = match (hovering(), action == WinAction::Close) {
-            (true, true) => Some(crate::grain::close_hover()),
-            (true, false) => Some(crate::grain::hover()),
+        let bg = match (hovering(), action == WinAction::Close, light_mode) {
+            (true, true, true) => Some(Fill::from((228, 64, 74))),
+            (true, false, true) => Some(Fill::from((211, 213, 223))),
+            (true, true, false) => Some(crate::grain::close_hover()),
+            (true, false, false) => Some(crate::grain::hover()),
             _ => None,
         };
-        let icon: &'static [u8] = match action {
-            WinAction::Minimize => ICON_MIN,
-            WinAction::Maximize if maximized() => ICON_RESTORE,
-            WinAction::Maximize => ICON_MAX,
-            WinAction::Close => ICON_CLOSE,
+        let icon: &'static [u8] = match (action, maximized(), light_mode) {
+            (WinAction::Minimize, _, true) => LIGHT_ICON_MIN,
+            (WinAction::Minimize, _, false) => ICON_MIN,
+            (WinAction::Maximize, true, true) => LIGHT_ICON_RESTORE,
+            (WinAction::Maximize, true, false) => ICON_RESTORE,
+            (WinAction::Maximize, false, true) => LIGHT_ICON_MAX,
+            (WinAction::Maximize, false, false) => ICON_MAX,
+            (WinAction::Close, _, true) => LIGHT_ICON_CLOSE,
+            (WinAction::Close, _, false) => ICON_CLOSE,
         };
 
         let button = rect().width(Size::px(46.)).height(Size::px(36.));
