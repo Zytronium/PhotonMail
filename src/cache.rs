@@ -1,7 +1,7 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     thread,
 };
 
@@ -71,28 +71,48 @@ impl EmailCache {
 
 #[derive(Clone)]
 pub(crate) struct CacheWriter {
-    tx: mpsc::Sender<EmailCache>,
+    pending: Arc<Mutex<Option<EmailCache>>>,
+    tx: mpsc::SyncSender<()>,
 }
 
 impl CacheWriter {
     pub fn start() -> Self {
-        let (tx, rx) = mpsc::channel::<EmailCache>();
+        let pending = Arc::new(Mutex::new(None));
+        let writer_pending = Arc::clone(&pending);
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
         thread::Builder::new()
             .name("photon-mail-cache".into())
             .spawn(move || {
-                while let Ok(cache) = rx.recv() {
-                    if let Err(error) = save_to_disk(&cache) {
-                        eprintln!("Could not save email cache: {error}");
+                while rx.recv().is_ok() {
+                    loop {
+                        let cache = writer_pending
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .take();
+                        let Some(cache) = cache else { break };
+                        if let Err(error) = save_to_disk(&cache) {
+                            eprintln!("Could not save email cache: {error}");
+                        }
                     }
                 }
             })
             .expect("failed to spawn the email cache writer");
-        Self { tx }
+        Self { pending, tx }
     }
 
     pub fn save(&self, cache: EmailCache) {
-        let _ = self.tx.send(cache);
+        schedule_cache_save(&self.pending, &self.tx, cache);
     }
+}
+
+fn schedule_cache_save(
+    pending: &Mutex<Option<EmailCache>>,
+    tx: &mpsc::SyncSender<()>,
+    cache: EmailCache,
+) {
+    *pending.lock().unwrap_or_else(|error| error.into_inner()) = Some(cache);
+    // A queued wake-up is enough: the writer always takes the newest pending snapshot.
+    let _ = tx.try_send(());
 }
 
 pub fn load_async() -> async_channel::Receiver<EmailCache> {
@@ -141,4 +161,29 @@ fn save_to_path(cache: &EmailCache, path: &Path) -> io::Result<()> {
     let temporary = path.with_file_name(format!("{file_name}.tmp"));
     fs::write(&temporary, contents)?;
     fs::rename(temporary, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_cache_snapshots_are_coalesced() {
+        let pending = Mutex::new(None);
+        let (tx, rx) = mpsc::sync_channel(1);
+
+        for version in 1..=3 {
+            schedule_cache_save(
+                &pending,
+                &tx,
+                EmailCache {
+                    version,
+                    emails: Vec::new(),
+                },
+            );
+        }
+
+        assert_eq!(rx.try_iter().count(), 1);
+        assert_eq!(pending.lock().unwrap().take().unwrap().version, 3);
+    }
 }
