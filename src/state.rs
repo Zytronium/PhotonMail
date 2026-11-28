@@ -745,24 +745,27 @@ impl AppState {
 
     /// Unread mails in one folder of one account.
     pub fn account_folder_unread(&self, a: usize, f: usize) -> usize {
-        self.store
-            .read()
-            .mails
-            .iter()
-            .filter(|m| !m.removed && m.account == a && m.folder == f && m.unread)
-            .count()
+        self.folder_unread(Some(a), f)
     }
 
-    /// Unread inbox mails for one account, or all accounts for `None`.
-    pub fn inbox_unread(&self, a: Option<usize>) -> usize {
+    /// Unread mails in one folder across the selected account scope.
+    pub fn folder_unread(&self, account: Option<usize>, folder: usize) -> usize {
         self.store
             .read()
             .mails
             .iter()
             .filter(|m| {
-                !m.removed && m.folder == INBOX && a.map_or(true, |x| m.account == x) && m.unread
+                !m.removed
+                    && account.map_or(true, |a| m.account == a)
+                    && m.folder == folder
+                    && m.unread
             })
             .count()
+    }
+
+    /// Unread inbox mails for one account, or all accounts for `None`.
+    pub fn inbox_unread(&self, a: Option<usize>) -> usize {
+        self.folder_unread(a, INBOX)
     }
 
     /// Unread starred mails across all folders of one account.
@@ -1560,7 +1563,7 @@ fn visible_selection(selected: Option<usize>, visible: &[usize]) -> Option<usize
 mod tests {
     use super::{visible_mail_indices, visible_selection};
     use crate::{
-        mail::{ARCHIVE, INBOX, TRASH},
+        mail::{ARCHIVE, INBOX, SPAM, TRASH},
         model::Store,
     };
 
@@ -1624,6 +1627,43 @@ mod tests {
         assert_eq!(
             visible_mail_indices(&mails, Some(0), INBOX, false, false, None),
             vec![0]
+        );
+    }
+
+    #[test]
+    fn global_spam_view_includes_spam_from_all_accounts_only() {
+        let base = Store::demo().mails[0].clone();
+
+        let mut spam_first_account = base.clone();
+        spam_first_account.account = 0;
+        spam_first_account.folder = SPAM;
+        spam_first_account.uid = 1;
+        spam_first_account.ts = 10;
+
+        let mut spam_second_account = base.clone();
+        spam_second_account.account = 1;
+        spam_second_account.folder = SPAM;
+        spam_second_account.uid = 2;
+        spam_second_account.ts = 20;
+
+        let mut inbox = base.clone();
+        inbox.account = 0;
+        inbox.folder = INBOX;
+        inbox.uid = 3;
+        inbox.ts = 30;
+
+        let mut removed_spam = base;
+        removed_spam.account = 1;
+        removed_spam.folder = SPAM;
+        removed_spam.uid = 4;
+        removed_spam.ts = 40;
+        removed_spam.removed = true;
+
+        let mails = vec![spam_first_account, spam_second_account, inbox, removed_spam];
+
+        assert_eq!(
+            visible_mail_indices(&mails, None, SPAM, false, false, None),
+            vec![1, 0]
         );
     }
 

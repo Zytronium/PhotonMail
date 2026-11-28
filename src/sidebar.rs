@@ -3,6 +3,7 @@ use freya::prelude::*;
 use crate::{
     data::{FOLDERS, LABELS},
     icons::*,
+    mail::SPAM as SPAM_FOLDER,
     model::Summary,
     state::{AppState, View},
     theme::{DARK, Rgb},
@@ -49,6 +50,16 @@ impl Component for Sidebar {
             count: state.starred_unread(),
             indent: 0.,
             on_press: (move |_| s_starred.go_global_starred()).into(),
+        }));
+
+        let mut s_spam = state;
+        rows.push(rect().child(Item {
+            lead: Lead::Icon(SPAM),
+            text: "Spam".to_string(),
+            active: in_mail && !starred_only && acc.is_none() && fol == SPAM_FOLDER,
+            count: state.folder_unread(None, SPAM_FOLDER),
+            indent: 0.,
+            on_press: (move |_| s_spam.go(None, SPAM_FOLDER)).into(),
         }));
 
         // Accounts section header

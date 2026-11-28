@@ -9,7 +9,7 @@ use freya_components::{
 use crate::{
     data::FOLDERS,
     icons::*,
-    mail::{DRAFTS, SENT},
+    mail::{DRAFTS, INBOX, SENT},
     state::{AppState, mail_matches_search_query},
     theme::DARK,
     widgets::{Chip, ProfileAvatar, divider, dot, icon},
@@ -341,7 +341,7 @@ impl Component for MessageList {
 
         let title = if starred_only {
             "Starred".to_string()
-        } else if acc.is_none() {
+        } else if acc.is_none() && fol == INBOX {
             "All inboxes".to_string()
         } else {
             FOLDERS.get(fol).copied().unwrap_or("Inbox").to_string()
