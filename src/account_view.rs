@@ -20,7 +20,7 @@ const FASTMAIL_LOGO: &[u8] = include_bytes!("../assets/provider-logos/fastmail.s
 ///
 /// Steps:
 /// 1. **Account** — email address, display name, and password or provider sign-in
-/// 2. **Server** — IMAP host and port (993 for TLS, 143 for STARTTLS)
+/// 2. **Server** — IMAP host and port (993 for TLS, 143/1143 for STARTTLS)
 /// 3. **Verify** — review settings and connect
 ///
 /// Gmail and Outlook use their installed-app OAuth flows and XOAUTH2 for IMAP and SMTP.
@@ -450,7 +450,7 @@ impl Component for AddAccountView {
                         secret: false,
                     })
                     .child(AddAccountFormField {
-                        label: "IMAP port (993 TLS, 143 STARTTLS)",
+                        label: "IMAP port (993 TLS, 143/1143 STARTTLS)",
                         placeholder: "993",
                         value: port.clone(),
                         secret: false,
@@ -899,7 +899,7 @@ impl Component for EditAccountView {
                                 .spacing(8.)
                                 .child(
                                     rect().width(Size::flex(1.)).child(AddAccountFormField {
-                                        label: "IMAP port (993 TLS, 143 STARTTLS)",
+                                        label: "IMAP port (993 TLS, 143/1143 STARTTLS)",
                                         placeholder: "993",
                                         value: port.clone(),
                                         secret: false,

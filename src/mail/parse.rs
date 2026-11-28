@@ -7,23 +7,6 @@ use mail_parser::{MessageParser, MimeHeaders, PartType};
 use super::{AttachmentInfo, BodyData};
 use crate::data::MailContentType;
 
-/// ENVELOPE strings arrive raw, so a subject or display name can still be an RFC 2047
-/// encoded word (`=?UTF-8?B?…?=`). Let mail-parser decode it by wrapping it in a header.
-pub fn decode_text(raw: &[u8]) -> String {
-    let plain = String::from_utf8_lossy(raw);
-    if !plain.contains("=?") {
-        return plain.trim().to_string();
-    }
-    let mut buf = Vec::with_capacity(raw.len() + 16);
-    buf.extend_from_slice(b"Subject: ");
-    buf.extend_from_slice(raw);
-    buf.extend_from_slice(b"\r\n\r\n");
-    MessageParser::default()
-        .parse_headers(&buf)
-        .and_then(|m| m.subject().map(|s| s.trim().to_string()))
-        .unwrap_or_else(|| plain.trim().to_string())
-}
-
 /// Parse a full RFC 822 message into what the reader needs.
 pub fn parse_body(raw: &[u8]) -> BodyData {
     let Some(msg) = MessageParser::default().parse(raw) else {

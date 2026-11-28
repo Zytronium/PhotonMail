@@ -4,7 +4,7 @@
 //! Efficiency notes, in order of impact:
 //!
 //! * **Headers only.** The list is built from a single batched
-//!   `FETCH (UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE)`; no bodies, no per-message
+//!   `FETCH (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])`; no bodies, no per-message
 //!   round trips. The newest page is fetched and shown first, then older rows follow.
 //! * **Bodies on demand** (`BODY.PEEK[]`, so reading never sets `\Seen` by accident),
 //!   plus a small background prefetch of the newest INBOX messages so they open instantly.
@@ -20,7 +20,6 @@
 //!   recovery is an incremental sync, not a full re-download.
 
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     fmt::Display,
     future::Future,
@@ -34,6 +33,7 @@ use async_imap::{
     types::{Fetch, Flag, Name, NameAttribute},
 };
 use futures::TryStreamExt;
+use mail_parser::{Address, Message, MessageParser};
 use tokio::{
     net::TcpStream,
     sync::{
@@ -44,7 +44,12 @@ use tokio::{
 };
 use tokio_rustls::{
     TlsConnector,
-    rustls::{self, pki_types::ServerName},
+    rustls::{
+        self, DigitallySignedStruct, Error as TlsError, SignatureScheme,
+        client::danger::{HandshakeSignatureValid, ServerCertVerified},
+        client::{WebPkiServerVerifier, danger::ServerCertVerifier},
+        pki_types::{CertificateDer, ServerName, UnixTime},
+    },
 };
 
 use super::{
@@ -74,7 +79,19 @@ const PREFETCH_MAX_SIZE: u32 = 512 * 1024;
 const PREFETCH_BATCH: usize = 5;
 const MAX_MESSAGE_SIZE: u32 = 16 * 1024 * 1024;
 
-const HEADER_QUERY: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE)";
+const HEADER_QUERY: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])";
+
+fn imap_uses_starttls(port: u16) -> bool {
+    matches!(port, 143 | 1143)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -234,9 +251,9 @@ async fn expunge_uid(session: &mut Session, uid: u32, has_uidplus: bool) -> Res<
 // Connection
 // ---------------------------------------------------------------------------
 
-fn tls_config() -> Arc<rustls::ClientConfig> {
+fn tls_config(host: &str) -> Arc<rustls::ClientConfig> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    CONFIG
+    let standard_config = CONFIG
         .get_or_init(|| {
             let roots = rustls::RootCertStore {
                 roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
@@ -251,10 +268,101 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
                 .with_no_client_auth();
             Arc::new(config)
         })
-        .clone()
+        .clone();
+
+    if !is_loopback_host(host) {
+        return standard_config;
+    }
+
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let standard_verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .expect("WebPKI verifier");
+    let verifier = Arc::new(LoopbackServerCertVerifier {
+        standard_verifier,
+        provider: provider.clone(),
+    });
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("rustls protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    Arc::new(config)
 }
 
-/// TCP → TLS (implicit, normally port 993) or STARTTLS (port 143) → authenticate.
+#[derive(Debug)]
+struct LoopbackServerCertVerifier {
+    standard_verifier: Arc<WebPkiServerVerifier>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl ServerCertVerifier for LoopbackServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        if is_loopback_server_name(server_name) {
+            return Ok(ServerCertVerified::assertion());
+        }
+
+        self.standard_verifier.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn is_loopback_server_name(server_name: &ServerName<'_>) -> bool {
+    is_loopback_host(server_name.to_str().as_ref())
+}
+
+/// TCP → TLS (implicit, normally port 993) or STARTTLS (ports 143/1143) → authenticate.
 async fn connect(cfg: &AccountConfig, password: &str, account_id: Option<&str>) -> Res<Session> {
     let tcp = match timeout(
         CONNECT_TIMEOUT,
@@ -268,7 +376,7 @@ async fn connect(cfg: &AccountConfig, password: &str, account_id: Option<&str>) 
     };
     let _ = tcp.set_nodelay(true);
 
-    if cfg.port == 143 {
+    if imap_uses_starttls(cfg.port) {
         let mut client = async_imap::Client::new(tcp);
         read_greeting(&mut client).await?;
         match timeout(
@@ -297,7 +405,7 @@ async fn tls_stream(host: &str, tcp: TcpStream) -> Res<tokio_rustls::client::Tls
         .map_err(|_| format!("Invalid server name: {host}"))?;
     io(
         "TLS handshake",
-        TlsConnector::from(tls_config()).connect(name, tcp),
+        TlsConnector::from(tls_config(host)).connect(name, tcp),
     )
     .await
 }
@@ -457,66 +565,46 @@ fn is_starred(f: &Fetch) -> bool {
     f.flags().any(|flag| matches!(flag, Flag::Flagged))
 }
 
-fn lossy(bytes: &Option<Cow<'_, [u8]>>) -> String {
-    bytes
-        .as_deref()
-        .map(|b| String::from_utf8_lossy(b).into_owned())
-        .unwrap_or_default()
+fn parse_message_headers(raw: &[u8]) -> Option<Message<'_>> {
+    MessageParser::default().parse_headers(raw)
 }
 
-/// Bare `user@host` addresses from an ENVELOPE address list. Entries without both a mailbox
-/// and a host are skipped (they are RFC 3501 group start/end markers).
-macro_rules! addr_emails {
-    ($list:expr) => {{
-        let mut out: Vec<String> = Vec::new();
-        if let Some(list) = $list {
-            for a in list {
-                let mailbox = lossy(&a.mailbox);
-                let host = lossy(&a.host);
-                if !mailbox.is_empty() && !host.is_empty() {
-                    out.push(format!("{mailbox}@{host}"));
-                }
-            }
-        }
-        out
-    }};
+fn address_emails(addresses: Option<&Address<'_>>) -> Vec<String> {
+    addresses
+        .into_iter()
+        .flat_map(|addresses| addresses.iter())
+        .filter_map(|address| address.address())
+        .map(str::to_string)
+        .collect()
 }
 
 fn header_row(f: &Fetch, sent_like: bool) -> Option<HeaderRow> {
     let uid = f.uid?;
-    let env = f.envelope();
+    let headers = f.header().and_then(parse_message_headers);
 
-    let subject = env
-        .and_then(|e| e.subject.as_deref())
-        .map(parse::decode_text)
+    let subject = headers
+        .as_ref()
+        .and_then(|message| message.subject())
+        .map(str::to_string)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "(no subject)".to_string());
 
     // Inbox-like folders show who it's from; Sent/Drafts show who it's to.
-    let people = env.and_then(|e| {
+    let people = headers.as_ref().and_then(|message| {
         if sent_like {
-            e.to.as_ref()
+            message.to()
         } else {
-            e.from.as_ref()
+            message.from()
         }
     });
-    let first = people.and_then(|v| v.first());
-
-    let email = match first {
-        Some(a) => {
-            let mailbox = lossy(&a.mailbox);
-            let host = lossy(&a.host);
-            if host.is_empty() {
-                mailbox
-            } else {
-                format!("{mailbox}@{host}")
-            }
-        }
-        None => String::new(),
-    };
+    let first = people.and_then(Address::first);
+    let email = first
+        .and_then(|address| address.address())
+        .unwrap_or_default()
+        .to_string();
     let name = first
-        .and_then(|a| a.name.as_deref())
-        .map(parse::decode_text)
+        .and_then(|address| address.name())
+        .map(str::to_string)
         .filter(|n| !n.is_empty());
 
     let mut from = name.unwrap_or_else(|| email.clone());
@@ -532,26 +620,27 @@ fn header_row(f: &Fetch, sent_like: bool) -> Option<HeaderRow> {
         from = format!("To: {from}");
     }
 
-    // Message-ID and In-Reply-To for reply threading. The ENVELOPE returns them exactly as
-    // written in the header, i.e. with the angle brackets; we store them without.
-    let message_id = env
-        .and_then(|e| e.message_id.as_deref())
-        .map(|m| String::from_utf8_lossy(m).into_owned())
-        .and_then(|m| parse::message_ids(&m).into_iter().next())
+    // Store Message-ID and In-Reply-To without their angle brackets.
+    let message_id = headers
+        .as_ref()
+        .and_then(|message| message.message_id())
+        .and_then(|message_id| parse::message_ids(message_id).into_iter().next())
         .unwrap_or_default();
-    let in_reply_to = env
-        .and_then(|e| e.in_reply_to.as_deref())
-        .map(|m| parse::message_ids(&String::from_utf8_lossy(m)).join(" "))
+    let in_reply_to = headers
+        .as_ref()
+        .and_then(|message| message.header_raw("In-Reply-To"))
+        .map(parse::message_ids)
+        .map(|ids| ids.join(" "))
         .unwrap_or_default();
 
     // Recipients (for Reply All and for reopening drafts) and Reply-To.
-    let to_emails = addr_emails!(env.and_then(|e| e.to.as_ref()));
-    let cc_emails = addr_emails!(env.and_then(|e| e.cc.as_ref()));
-    let bcc_emails = addr_emails!(env.and_then(|e| e.bcc.as_ref()));
+    let to_emails = address_emails(headers.as_ref().and_then(|message| message.to()));
+    let cc_emails = address_emails(headers.as_ref().and_then(|message| message.cc()));
+    let bcc_emails = address_emails(headers.as_ref().and_then(|message| message.bcc()));
     let reply_to = if sent_like {
         String::new()
     } else {
-        addr_emails!(env.and_then(|e| e.reply_to.as_ref())).join(", ")
+        address_emails(headers.as_ref().and_then(|message| message.reply_to())).join(", ")
     };
 
     Some(HeaderRow {
@@ -562,7 +651,10 @@ fn header_row(f: &Fetch, sent_like: bool) -> Option<HeaderRow> {
         from_email: email,
         subject,
         ts: message_timestamp(
-            env.and_then(|envelope| envelope.date.as_deref()),
+            headers
+                .as_ref()
+                .and_then(|message| message.header_raw("Date"))
+                .map(str::as_bytes),
             f.internal_date().map(|date| date.timestamp()),
         ),
         size: f.size.unwrap_or(0),
@@ -1684,6 +1776,110 @@ pub fn spawn_account(
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+    use tokio_rustls::rustls::pki_types::IpAddr;
+
+    #[test]
+    fn proton_bridge_imap_port_uses_starttls() {
+        assert!(imap_uses_starttls(1143));
+        assert!(imap_uses_starttls(143));
+        assert!(!imap_uses_starttls(993));
+    }
+
+    #[test]
+    fn utf8_message_headers_are_read_from_fetch_literal() {
+        assert!(HEADER_QUERY.contains("BODY.PEEK[HEADER]"));
+        assert!(!HEADER_QUERY.contains("ENVELOPE"));
+
+        let raw_headers = "From: \"bunny.net 🐰\" <hello@bunny.net>\r\n\
+            To: recipient@example.com\r\n\
+            Subject: Notice: Security Incident\r\n\
+            Message-ID: <incident@example.net>\r\n\
+            \r\n"
+            .as_bytes();
+        let mut response = format!(
+            "* 1667 FETCH (UID 1667 BODY[HEADER] {{{}}}\r\n",
+            raw_headers.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(raw_headers);
+        response.extend_from_slice(b" )\r\n");
+
+        let response = async_imap::imap_proto::types::Response::from_bytes(&response);
+        assert!(
+            response.is_ok(),
+            "UTF-8 header literal should be accepted as an IMAP FETCH response: {response:?}"
+        );
+
+        let message = parse_message_headers(raw_headers).expect("parse message headers");
+        assert_eq!(message.subject(), Some("Notice: Security Incident"));
+        assert_eq!(
+            message
+                .from()
+                .and_then(Address::first)
+                .and_then(|address| address.name()),
+            Some("bunny.net 🐰")
+        );
+        assert_eq!(message.message_id(), Some("incident@example.net"));
+    }
+
+    #[test]
+    fn loopback_host_detection_is_limited_to_loopback_names() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("LOCALHOST."));
+        assert!(is_loopback_host("::1"));
+        assert!(!is_loopback_host("mail.example.com"));
+        assert!(!is_loopback_host("192.168.1.1"));
+    }
+
+    #[test]
+    fn proton_bridge_self_signed_certificate_is_accepted_only_at_loopback() {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        let standard_verifier =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()
+                .expect("WebPKI verifier");
+        let verifier = LoopbackServerCertVerifier {
+            standard_verifier,
+            provider,
+        };
+        let certificate = CertificateDer::from(vec![0x30, 0x00]);
+        let loopback = ServerName::IpAddress(IpAddr::V4([127, 0, 0, 1].into()));
+        assert!(
+            verifier
+                .verify_server_cert(&certificate, &[], &loopback, &[], UnixTime::now())
+                .is_ok()
+        );
+        let localhost = ServerName::try_from("localhost").expect("valid loopback name");
+        assert!(
+            verifier
+                .verify_server_cert(&certificate, &[], &localhost, &[], UnixTime::now())
+                .is_ok()
+        );
+
+        let self_signed_certificate = CertificateDer::from(vec![0x30, 0x02]);
+        assert!(
+            verifier
+                .verify_server_cert(
+                    &self_signed_certificate,
+                    &[],
+                    &loopback,
+                    &[],
+                    UnixTime::now()
+                )
+                .is_ok()
+        );
+
+        let remote_host = ServerName::try_from("mail.example.com").expect("valid test server name");
+        assert!(
+            verifier
+                .verify_server_cert(&certificate, &[], &remote_host, &[], UnixTime::now())
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn read_greeting_consumes_the_server_greeting() {
