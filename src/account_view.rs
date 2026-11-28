@@ -19,11 +19,11 @@ const FASTMAIL_LOGO: &[u8] = include_bytes!("../assets/provider-logos/fastmail.s
 /// Multi-step account setup flow, inspired by SubspaceMail's wizard-style onboarding.
 ///
 /// Steps:
-/// 1. **Account** — email address, display name, and password or Google sign-in
+/// 1. **Account** — email address, display name, and password or provider sign-in
 /// 2. **Server** — IMAP host and port (993 for TLS, 143 for STARTTLS)
 /// 3. **Verify** — review settings and connect
 ///
-/// Gmail uses Google's installed-app OAuth flow and XOAUTH2 for IMAP and SMTP.
+/// Gmail and Outlook use their installed-app OAuth flows and XOAUTH2 for IMAP and SMTP.
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum SetupStep {
@@ -80,8 +80,11 @@ impl Component for AddAccountView {
         let sender_name = use_state(String::new);
         let password = use_state(String::new);
         let gmail_selected = use_state(|| false);
+        let microsoft_selected = use_state(|| false);
         let gmail_authenticating = use_state(|| false);
         let gmail_auth_status = use_state(String::new);
+        let microsoft_authenticating = use_state(|| false);
+        let microsoft_auth_status = use_state(String::new);
         let host = use_state(String::new);
         let port = use_state(|| "993".to_string());
         let smtp_host = use_state(String::new);
@@ -187,8 +190,6 @@ impl Component for AddAccountView {
 
         // Step content (scrollable so buttons aren't cut off)
         let step_content = if *show_provider_picker.read() {
-            let mut show_picker = show_provider_picker.clone();
-            let other_handler = EventHandler::new(move |_| show_picker.set(false));
             rect()
                 .spacing(14.)
                 .child(
@@ -207,12 +208,14 @@ impl Component for AddAccountView {
                             Some({
                                 let mut show_picker = show_provider_picker.clone();
                                 let mut gmail_selected = gmail_selected.clone();
+                                let mut microsoft_selected = microsoft_selected.clone();
                                 let mut host = host.clone();
                                 let mut port = port.clone();
                                 let mut smtp_host = smtp_host.clone();
                                 let mut smtp_port = smtp_port.clone();
                                 EventHandler::new(move |_| {
                                     gmail_selected.set(true);
+                                    microsoft_selected.set(false);
                                     host.set("imap.gmail.com".to_string());
                                     port.set("993".to_string());
                                     smtp_host.set("smtp.gmail.com".to_string());
@@ -221,7 +224,29 @@ impl Component for AddAccountView {
                                 })
                             }),
                         ))
-                        .child(provider_choice("Outlook", OUTLOOK_LOGO, false, None))
+                        .child(provider_choice(
+                            "Outlook",
+                            OUTLOOK_LOGO,
+                            true,
+                            Some({
+                                let mut show_picker = show_provider_picker.clone();
+                                let mut gmail_selected = gmail_selected.clone();
+                                let mut microsoft_selected = microsoft_selected.clone();
+                                let mut host = host.clone();
+                                let mut port = port.clone();
+                                let mut smtp_host = smtp_host.clone();
+                                let mut smtp_port = smtp_port.clone();
+                                EventHandler::new(move |_| {
+                                    gmail_selected.set(false);
+                                    microsoft_selected.set(true);
+                                    host.set("outlook.office365.com".to_string());
+                                    port.set("993".to_string());
+                                    smtp_host.set("smtp-mail.outlook.com".to_string());
+                                    smtp_port.set("587".to_string());
+                                    show_picker.set(false);
+                                })
+                            }),
+                        ))
                         .child(provider_choice("iCloud", ICLOUD_LOGO, false, None))
                         .child(provider_choice("Yahoo", YAHOO_LOGO, false, None))
                         .child(provider_choice("Fastmail", FASTMAIL_LOGO, false, None))
@@ -229,7 +254,16 @@ impl Component for AddAccountView {
                             "Other (IMAP / SMTP)",
                             MAIL,
                             true,
-                            Some(other_handler),
+                            Some({
+                                let mut show_picker = show_provider_picker.clone();
+                                let mut gmail_selected = gmail_selected.clone();
+                                let mut microsoft_selected = microsoft_selected.clone();
+                                EventHandler::new(move |_| {
+                                    gmail_selected.set(false);
+                                    microsoft_selected.set(false);
+                                    show_picker.set(false);
+                                })
+                            }),
                         )),
                 )
         } else {
@@ -322,6 +356,71 @@ impl Component for AddAccountView {
                                 DARK.muted
                             },
                         ).font_size(11.));
+                    } else if *microsoft_selected.read() {
+                        fields = fields
+                            .child(label().text("Sign in securely with Microsoft. Photon Mail uses OAuth and never sees your Microsoft password.").color(DARK.muted).font_size(12.))
+                            .child(label().text(if email.read().is_empty() {
+                                "Microsoft account: not connected".to_string()
+                            } else {
+                                format!("Microsoft account: {}", email.read())
+                            }).color(DARK.text).font_size(13.))
+                            .child({
+                                let mut authenticating = microsoft_authenticating.clone();
+                                let mut status = microsoft_auth_status.clone();
+                                let email = email.clone();
+                                let password = password.clone();
+                                rect()
+                                    .padding((8., 14., 8., 14.))
+                                    .corner_radius(6.)
+                                    .background(crate::grain::hover())
+                                    .cursor(if *authenticating.read() {
+                                        freya::winit::window::CursorIcon::Default
+                                    } else {
+                                        freya::winit::window::CursorIcon::Pointer
+                                    })
+                                    .on_press(move |_| {
+                                        if *authenticating.peek() {
+                                            return;
+                                        }
+                                        authenticating.set(true);
+                                        status.set("Waiting for Microsoft sign-in…".to_string());
+                                        let receiver = crate::mail::microsoft_oauth::sign_in_in_background();
+                                        let mut authenticating = authenticating.clone();
+                                        let mut status = status.clone();
+                                        let mut email = email.clone();
+                                        let mut password = password.clone();
+                                        freya::prelude::spawn(async move {
+                                            let result = receiver.recv().await.unwrap_or_else(|_| {
+                                                Err("Microsoft sign-in stopped unexpectedly.".to_string())
+                                            });
+                                            match result {
+                                                Ok(account) => {
+                                                    email.set(account.email.clone());
+                                                    password.set(format!(
+                                                        "{}{}",
+                                                        crate::mail::microsoft_oauth::REFRESH_TOKEN_PREFIX,
+                                                        account.refresh_token
+                                                    ));
+                                                    status.set(format!("Signed in as {}.", account.email));
+                                                }
+                                                Err(error) => status.set(error),
+                                            }
+                                            authenticating.set(false);
+                                        });
+                                    })
+                                    .child(label().text(if *microsoft_authenticating.read() {
+                                        "Signing in…"
+                                    } else {
+                                        "Sign in with Microsoft"
+                                    }).color(DARK.text).font_size(13.))
+                            })
+                            .child(label().text(microsoft_auth_status.read().clone()).color(
+                                if password.read().starts_with(crate::mail::microsoft_oauth::REFRESH_TOKEN_PREFIX) {
+                                    DARK.success
+                                } else {
+                                    DARK.muted
+                                },
+                            ).font_size(11.));
                     } else {
                         fields = fields
                         .child(AddAccountFormField {
@@ -477,6 +576,8 @@ impl Component for AddAccountView {
                                     label: "Auth",
                                     value: if *gmail_selected.read() {
                                         "Google OAuth 2.0".to_string()
+                                    } else if *microsoft_selected.read() {
+                                        "Microsoft OAuth 2.0".to_string()
                                     } else {
                                         "Password / OAuth token".to_string()
                                     },
@@ -521,6 +622,10 @@ impl Component for AddAccountView {
                 email.read().contains('@')
                     && if *gmail_selected.read() {
                         password.read().starts_with("oauth2-refresh:")
+                    } else if *microsoft_selected.read() {
+                        password
+                            .read()
+                            .starts_with(crate::mail::microsoft_oauth::REFRESH_TOKEN_PREFIX)
                     } else {
                         !password.read().is_empty()
                     }
@@ -605,6 +710,7 @@ impl Component for AddAccountView {
         } else {
             let mut step = current_step;
             let mut start_discovery = discover.clone();
+            let microsoft_selected = microsoft_selected.clone();
             rect()
                 .padding((8., 18., 8., 18.))
                 .corner_radius(6.)
@@ -618,7 +724,7 @@ impl Component for AddAccountView {
                 .on_press(move |_| {
                     if can_next {
                         if *step.read() == SetupStep::Account {
-                            start_discovery(false);
+                            start_discovery(*microsoft_selected.read());
                         }
                         let next = std::cmp::min(step.read().index() + 1, 2);
                         step.set(SetupStep::all()[next]);
@@ -728,6 +834,8 @@ impl Component for EditAccountView {
         let edit_detect_status = use_state(|| String::new());
         let gmail_authenticating = use_state(|| false);
         let gmail_auth_status = use_state(String::new);
+        let microsoft_authenticating = use_state(|| false);
+        let microsoft_auth_status = use_state(String::new);
 
         let mut col = rect()
             .width(Size::fill())
@@ -996,6 +1104,113 @@ impl Component for EditAccountView {
                         label()
                             .text(gmail_auth_status.read().clone())
                             .color(if gmail_auth_status.read().starts_with("Google sign-in refreshed") {
+                                DARK.success
+                            } else {
+                                DARK.muted
+                            })
+                            .font_size(11.),
+                    ),
+            );
+        }
+
+        if cfg.host.eq_ignore_ascii_case("outlook.office365.com") {
+            col = col.child(
+                rect()
+                    .spacing(8.)
+                    .child(label().text("Microsoft sign-in").color(DARK.muted).font_size(13.))
+                    .child(
+                        label()
+                            .text("Reconnect with Microsoft to replace the saved refresh token. Restart Photon Mail afterward.")
+                            .color(DARK.muted)
+                            .font_size(12.),
+                    )
+                    .child({
+                        let mut authenticating = microsoft_authenticating.clone();
+                        let mut status = microsoft_auth_status.clone();
+                        let expected_email = cfg.email.clone();
+                        let account_id = cfg.id.clone();
+                        rect()
+                            .padding((8., 14., 8., 14.))
+                            .corner_radius(6.)
+                            .background(crate::grain::hover())
+                            .cursor(if *authenticating.read() {
+                                freya::winit::window::CursorIcon::Default
+                            } else {
+                                freya::winit::window::CursorIcon::Pointer
+                            })
+                            .on_press(move |_| {
+                                if *authenticating.peek() {
+                                    return;
+                                }
+                                authenticating.set(true);
+                                status.set("Waiting for Microsoft sign-in…".to_string());
+                                let receiver = crate::mail::microsoft_oauth::sign_in_in_background();
+                                let mut authenticating = authenticating.clone();
+                                let mut status = status.clone();
+                                let expected_email = expected_email.clone();
+                                let account_id = account_id.clone();
+                                freya::prelude::spawn(async move {
+                                    let result = receiver.recv().await.unwrap_or_else(|_| {
+                                        Err("Microsoft sign-in stopped unexpectedly.".to_string())
+                                    });
+                                    match result {
+                                        Ok(account)
+                                            if !account.email.eq_ignore_ascii_case(&expected_email) =>
+                                        {
+                                            status.set(format!(
+                                                "Microsoft returned {}, but this account is {}. No token was changed.",
+                                                account.email, expected_email
+                                            ));
+                                        }
+                                        Ok(account) => {
+                                            let secret = format!(
+                                                "{}{}",
+                                                crate::mail::microsoft_oauth::REFRESH_TOKEN_PREFIX,
+                                                account.refresh_token
+                                            );
+                                            let (save_tx, save_rx) = async_channel::bounded(1);
+                                            let save_thread = std::thread::Builder::new()
+                                                .name("photon-mail-microsoft-keyring".into())
+                                                .spawn(move || {
+                                                    let result = crate::mail::config::save_password(
+                                                        &account_id,
+                                                        &secret,
+                                                    );
+                                                    let _ = save_tx.send_blocking(result);
+                                                });
+                                            let saved = match save_thread {
+                                                Ok(_) => save_rx.recv().await.unwrap_or_else(|_| {
+                                                    Err("Keyring update stopped unexpectedly.".to_string())
+                                                }),
+                                                Err(error) => Err(format!(
+                                                    "Couldn't start the keyring update: {error}"
+                                                )),
+                                            };
+                                            status.set(match saved {
+                                                Ok(()) => "Microsoft sign-in refreshed. Restart Photon Mail to reconnect with the new token.".to_string(),
+                                                Err(error) => format!("Couldn't save the Microsoft token to the system keyring: {error}"),
+                                            });
+                                        }
+                                        Err(error) => status.set(error),
+                                    }
+                                    authenticating.set(false);
+                                });
+                            })
+                            .child(
+                                label()
+                                    .text(if *microsoft_authenticating.read() {
+                                        "Signing in…"
+                                    } else {
+                                        "Reconnect Microsoft"
+                                    })
+                                    .color(DARK.text)
+                                    .font_size(13.),
+                            )
+                    })
+                    .child(
+                        label()
+                            .text(microsoft_auth_status.read().clone())
+                            .color(if microsoft_auth_status.read().starts_with("Microsoft sign-in refreshed") {
                                 DARK.success
                             } else {
                                 DARK.muted

@@ -255,7 +255,7 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
 }
 
 /// TCP → TLS (implicit, normally port 993) or STARTTLS (port 143) → authenticate.
-async fn connect(cfg: &AccountConfig, password: &str) -> Res<Session> {
+async fn connect(cfg: &AccountConfig, password: &str, account_id: Option<&str>) -> Res<Session> {
     let tcp = match timeout(
         CONNECT_TIMEOUT,
         TcpStream::connect((cfg.host.as_str(), cfg.port)),
@@ -283,12 +283,12 @@ async fn connect(cfg: &AccountConfig, password: &str) -> Res<Session> {
         }
         let tcp = client.into_inner();
         let tls = tls_stream(&cfg.host, tcp).await?;
-        authenticate(async_imap::Client::new(tls), cfg, password).await
+        authenticate(async_imap::Client::new(tls), cfg, password, account_id).await
     } else {
         let tls = tls_stream(&cfg.host, tcp).await?;
         let mut client = async_imap::Client::new(tls);
         read_greeting(&mut client).await?;
-        authenticate(client, cfg, password).await
+        authenticate(client, cfg, password, account_id).await
     }
 }
 
@@ -326,8 +326,9 @@ async fn authenticate(
     client: async_imap::Client<tokio_rustls::client::TlsStream<TcpStream>>,
     cfg: &AccountConfig,
     secret: &str,
+    account_id: Option<&str>,
 ) -> Res<Session> {
-    let oauth_token = super::google_oauth::access_token(secret).await?;
+    let oauth_token = super::oauth::access_token(secret, account_id).await?;
     let auth = if let Some(token) = oauth_token {
         timeout(
             IO_TIMEOUT,
@@ -352,7 +353,7 @@ async fn authenticate(
 
 /// Used by "Add account": proves host, TLS and credentials work before anything is saved.
 pub async fn verify(cfg: &AccountConfig, password: &str) -> Res<()> {
-    let mut session = connect(cfg, password).await?;
+    let mut session = connect(cfg, password, None).await?;
     let _ = timeout(Duration::from_secs(5), session.logout()).await;
     Ok(())
 }
@@ -808,7 +809,7 @@ impl Worker {
     }
 
     async fn connect_and_discover(&mut self) -> Res<()> {
-        let mut session = connect(&self.cfg, &self.password).await?;
+        let mut session = connect(&self.cfg, &self.password, Some(&self.cfg.id)).await?;
         let caps = io("CAPABILITY", session.capabilities()).await?;
         self.has_move = caps.has_str("MOVE");
         self.has_uidplus = caps.has_str("UIDPLUS");
@@ -1572,7 +1573,7 @@ async fn idle_session(
     password: &str,
     poke: &UnboundedSender<WorkerSignal>,
 ) -> Res<()> {
-    let mut session = connect(cfg, password).await?;
+    let mut session = connect(cfg, password, Some(&cfg.id)).await?;
     let caps = io("CAPABILITY", session.capabilities()).await?;
 
     if !caps.has_str("IDLE") {

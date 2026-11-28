@@ -18,6 +18,8 @@ pub mod engine;
 pub(crate) mod formatting;
 pub(crate) mod google_oauth;
 mod imap;
+pub(crate) mod microsoft_oauth;
+mod oauth;
 pub mod parse;
 pub mod quoting;
 mod smtp;

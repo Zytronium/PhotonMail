@@ -2,7 +2,7 @@
 
 Below is a **non-exhaustive** list of planned features for Photon Mail.
 
-- Add ~~Gmail,~~ Outlook, iCloud, Yahoo, and Fastmail providers for new accounts
+- Add ~~Gmail,~~ ~~Outlook,~~ iCloud, Yahoo, and Fastmail providers for new accounts
 - Email signatures
 - Mailing list banner (with unsubscribe button) on messages from a mailing list
 - Encryption key support

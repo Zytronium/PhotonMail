@@ -141,7 +141,7 @@ pub async fn send_email(cfg: &AccountConfig, password: &str, raw: &str) -> Resul
             .to_string()
     })?;
 
-    let oauth_token = super::google_oauth::access_token(password).await?;
+    let oauth_token = super::oauth::access_token(password, Some(&cfg.id)).await?;
     let creds = Credentials::new(
         cfg.username.clone(),
         oauth_token.clone().unwrap_or_else(|| password.to_string()),

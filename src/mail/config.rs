@@ -810,6 +810,16 @@ mod tests {
 
     #[test]
     fn provider_settings_use_submission_ports_and_hosts() {
+        let outlook = discover_settings("user@outlook.com").unwrap();
+        assert_eq!(outlook.imap.host, "outlook.office365.com");
+        assert_eq!(outlook.smtp.host, "smtp-mail.outlook.com");
+        assert_eq!(outlook.smtp.port, 587);
+
+        let microsoft_365 = discover_settings("user@company.office365.com").unwrap();
+        assert_eq!(microsoft_365.imap.host, "outlook.office365.com");
+        assert_eq!(microsoft_365.smtp.host, "smtp.office365.com");
+        assert_eq!(microsoft_365.smtp.port, 587);
+
         let fastmail = discover_settings("user@fastmail.com").unwrap();
         assert_eq!(fastmail.smtp.host, "smtp.fastmail.com");
         assert_eq!(fastmail.smtp.port, 465);
