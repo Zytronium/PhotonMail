@@ -157,6 +157,7 @@ impl Component for AddAccountView {
         let mut col = rect()
             .width(Size::fill())
             .height(Size::fill())
+            .content(Content::Flex)
             .padding(16.)
             .spacing(16.)
             .child(

@@ -38,7 +38,10 @@ impl Component for Reader {
             View::AddAccount | View::Preferences | View::Settings(_) | View::EditAccount(_)
         );
 
-        let mut col = rect().spacing(16.).padding(10.);
+        let mut col = rect()
+            .content(Content::Flex)
+            .spacing(16.)
+            .padding(10.);
 
         // Back button when in a sub-view (not for Compose, which has its own close)
         if show_back {
@@ -106,7 +109,7 @@ impl Component for Reader {
             View::EditAccount(index) => rect().child(EditAccountView { state, index }),
         };
 
-        col = col.child(body.width(Size::fill()).height(Size::fill()));
+        col = col.child(body.width(Size::fill()).height(Size::flex(1.)));
 
         let fs = *state.focus_state.read();
         let has_focus = fs.keyboard_active && fs.area == crate::keyboard::FocusArea::Reader;
