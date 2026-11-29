@@ -3,6 +3,7 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 use freya::prelude::*;
 use freya_components::{
     input::InputColorsThemePartial,
+    menu::{MenuContainerThemePartial, MenuItemThemePartial},
     scrollviews::{ScrollConfig, VirtualScrollView, use_scroll_controller},
 };
 
@@ -13,7 +14,7 @@ use crate::{
         ARCHIVE as ARCHIVE_FOLDER, DRAFTS, INBOX as INBOX_FOLDER, SENT, SPAM as SPAM_FOLDER,
         TRASH as TRASH_FOLDER,
     },
-    state::{AppState, mail_matches_search_query},
+    state::{AppState, bulk_toggle_target, mail_matches_search_query},
     theme::DARK,
     widgets::{Chip, ProfileAvatar, divider, dot, icon},
 };
@@ -654,6 +655,7 @@ impl Component for MessageRow {
         let mut s_trash = state;
         let mut s_read = state;
         let mut s_star = state;
+        let mut s_restore = state;
         let mut s_bulk_select = state;
 
         // Date, or quick actions while hovering. Same fixed height in both states.
@@ -742,9 +744,21 @@ impl Component for MessageRow {
                         .cursor(freya::winit::window::CursorIcon::Pointer)
                         .on_press(move |e: Event<PressEventData>| {
                             e.stop_propagation();
-                            s_trash.trash(i);
+                            if m.folder == TRASH_FOLDER {
+                                s_restore.unarchive(i);
+                            } else {
+                                s_trash.trash(i);
+                            }
                         })
-                        .child(icon(TRASH, 16., DARK.muted)),
+                        .child(icon(
+                            if m.folder == TRASH_FOLDER {
+                                INBOX
+                            } else {
+                                TRASH
+                            },
+                            16.,
+                            DARK.muted,
+                        )),
                 )
                 .child(
                     rect()
@@ -840,6 +854,20 @@ impl Component for MessageRow {
         };
         row.on_pointer_enter(move |_| hovering.set(true))
             .on_pointer_leave(move |_| hovering.set(false))
+            .on_secondary_down(move |_| {
+                let selected_indices = {
+                    let mut bulk_selected_state = state.bulk_selected.clone();
+                    let mut bulk_selected = bulk_selected_state.write();
+                    if !bulk_selected.contains(&i) {
+                        bulk_selected.clear();
+                        bulk_selected.insert(i);
+                    }
+                    let mut indices = bulk_selected.iter().copied().collect::<Vec<_>>();
+                    indices.sort_unstable();
+                    indices
+                };
+                ContextMenu::open_from_down(mail_context_menu(state, selected_indices));
+            })
             .on_press(move |_e: Event<PressEventData>| {
                 if m.folder == DRAFTS {
                     let mut s_compose = state.clone();
@@ -923,6 +951,117 @@ impl Component for MessageRow {
                     ),
             )
     }
+}
+
+fn pointer_menu_button(button: MenuButton) -> impl IntoElement {
+    rect()
+        .cursor(freya::winit::window::CursorIcon::Pointer)
+        .width(Size::fill_minimum())
+        .content(Content::fit())
+        .child(button)
+}
+
+fn mail_context_menu(state: AppState, indices: Vec<usize>) -> Menu {
+    let (target_starred, target_archived, target_trashed, target_spam, target_read) = {
+        let store = state.store.read();
+        let mails = indices
+            .iter()
+            .filter_map(|index| store.mails.get(*index))
+            .collect::<Vec<_>>();
+        (
+            bulk_toggle_target(mails.iter().map(|mail| mail.starred)),
+            bulk_toggle_target(mails.iter().map(|mail| mail.folder == ARCHIVE_FOLDER)),
+            bulk_toggle_target(mails.iter().map(|mail| mail.folder == TRASH_FOLDER)),
+            bulk_toggle_target(mails.iter().map(|mail| mail.folder == SPAM_FOLDER)),
+            bulk_toggle_target(mails.iter().map(|mail| !mail.unread)),
+        )
+    };
+
+    let mut s_star = state;
+    let star_indices = indices.clone();
+    let mut s_archive = state;
+    let archive_indices = indices.clone();
+    let mut s_trash = state;
+    let trash_indices = indices.clone();
+    let mut s_spam = state;
+    let spam_indices = indices.clone();
+    let mut s_read = state;
+
+    let item_theme = MenuItemThemePartial::new()
+        .background(DARK.panel)
+        .hover_background(DARK.hover)
+        .select_background(DARK.selected)
+        .border_fill(DARK.panel)
+        .focus_border_fill(DARK.accent)
+        .corner_radius(6.)
+        .color(DARK.text)
+        .select_color(DARK.text);
+
+    Menu::new()
+        .theme(
+            MenuContainerThemePartial::new()
+                .background(DARK.panel)
+                .padding((4., 4.))
+                .shadow(DARK.divider)
+                .border_fill(DARK.divider)
+                .corner_radius(8.),
+        )
+        .child(
+            pointer_menu_button(
+                MenuButton::new()
+                    .theme(item_theme.clone())
+                    .on_press(move |_| s_star.bulk_toggle_star(&star_indices))
+                    .child(if target_starred { "Star" } else { "Unstar" }),
+            ),
+        )
+        .child(
+            pointer_menu_button(
+                MenuButton::new()
+                    .theme(item_theme.clone())
+                    .on_press(move |_| s_archive.bulk_archive(&archive_indices))
+                    .child(if target_archived {
+                        "Archive"
+                    } else {
+                        "Unarchive"
+                    }),
+            ),
+        )
+        .child(
+            pointer_menu_button(
+                MenuButton::new()
+                    .theme(item_theme.clone())
+                    .on_press(move |_| s_trash.bulk_toggle_trash(&trash_indices))
+                    .child(if target_trashed {
+                        "Delete"
+                    } else {
+                        "Move to inbox"
+                    }),
+            ),
+        )
+        .child(
+            pointer_menu_button(
+                MenuButton::new()
+                    .theme(item_theme.clone())
+                    .on_press(move |_| s_spam.bulk_spam(&spam_indices))
+                    .child(if target_spam {
+                        "Move to spam"
+                    } else {
+                        "Not spam"
+                    }),
+            ),
+        )
+        .child(
+            pointer_menu_button(
+                MenuButton::new()
+                    .theme(item_theme)
+                    .on_press(move |_| s_read.bulk_set_unread(&indices, !target_read))
+                    .child(if target_read {
+                        "Mark as read"
+                    } else {
+                        "Mark as unread"
+                    }),
+            ),
+        )
 }
 
 fn bulk_read_action(unread_states: impl IntoIterator<Item = bool>) -> (&'static str, bool) {

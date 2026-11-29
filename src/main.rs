@@ -245,6 +245,7 @@ fn app() -> impl IntoElement {
             fs.keyboard_active = false;
             state.focus_state.set(fs);
         })
+        .child(ContextMenuViewer::new())
         .child(Titlebar { state })
         .maybe_child(send_error.map(|msg| {
             rect()

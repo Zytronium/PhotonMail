@@ -1116,15 +1116,16 @@ impl AppState {
     }
 
     pub fn bulk_archive(&mut self, indices: &[usize]) {
-        let all_archived = !indices.is_empty()
-            && indices.iter().all(|index| {
-                self.store
-                    .read()
+        let target_archived = {
+            let store = self.store.read();
+            bulk_toggle_target(indices.iter().map(|index| {
+                store
                     .mails
                     .get(*index)
                     .is_some_and(|mail| mail.folder == ARCHIVE)
-            });
-        let destination = if all_archived { INBOX } else { ARCHIVE };
+            }))
+        };
+        let destination = if target_archived { ARCHIVE } else { INBOX };
         for &index in indices {
             self.move_mail(index, destination);
         }
@@ -1132,15 +1133,33 @@ impl AppState {
     }
 
     pub fn bulk_spam(&mut self, indices: &[usize]) {
-        let all_spam = !indices.is_empty()
-            && indices.iter().all(|index| {
-                self.store
-                    .read()
+        let target_spam = {
+            let store = self.store.read();
+            bulk_toggle_target(indices.iter().map(|index| {
+                store
                     .mails
                     .get(*index)
                     .is_some_and(|mail| mail.folder == SPAM)
-            });
-        let destination = if all_spam { INBOX } else { SPAM };
+            }))
+        };
+        let destination = if target_spam { SPAM } else { INBOX };
+        for &index in indices {
+            self.move_mail(index, destination);
+        }
+        self.clear_bulk_selection();
+    }
+
+    pub fn bulk_toggle_trash(&mut self, indices: &[usize]) {
+        let target_trashed = {
+            let store = self.store.read();
+            bulk_toggle_target(indices.iter().map(|index| {
+                store
+                    .mails
+                    .get(*index)
+                    .is_some_and(|mail| mail.folder == TRASH)
+            }))
+        };
+        let destination = if target_trashed { TRASH } else { INBOX };
         for &index in indices {
             self.move_mail(index, destination);
         }
@@ -1162,12 +1181,40 @@ impl AppState {
     }
 
     pub fn toggle_star(&mut self, i: usize) {
+        let target_starred = self
+            .store
+            .read()
+            .mails
+            .get(i)
+            .is_some_and(|mail| !mail.starred);
+        self.set_starred(i, target_starred);
+    }
+
+    pub fn bulk_toggle_star(&mut self, indices: &[usize]) {
+        let target_starred = {
+            let store = self.store.read();
+            bulk_toggle_target(
+                indices
+                    .iter()
+                    .map(|index| store.mails.get(*index).is_some_and(|mail| mail.starred)),
+            )
+        };
+        for &index in indices {
+            self.set_starred(index, target_starred);
+        }
+        self.clear_bulk_selection();
+    }
+
+    fn set_starred(&mut self, i: usize, starred: bool) {
         let (account, folder, uid, starred) = {
             let mut store = self.store.write();
             let Some(mail) = store.mails.get_mut(i) else {
                 return;
             };
-            mail.starred = !mail.starred;
+            if mail.starred == starred {
+                return;
+            }
+            mail.starred = starred;
             (mail.account, mail.folder, mail.uid, mail.starred)
         };
         if uid != 0 {
@@ -1686,12 +1733,17 @@ fn set_visible_selection(selected: &mut HashSet<usize>, indices: &[usize], selec
     }
 }
 
+pub(crate) fn bulk_toggle_target(statuses: impl IntoIterator<Item = bool>) -> bool {
+    !statuses.into_iter().all(|active| active)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
     use super::{
-        set_visible_selection, toggle_index_selection, visible_mail_indices, visible_selection,
+        bulk_toggle_target, set_visible_selection, toggle_index_selection, visible_mail_indices,
+        visible_selection,
     };
     use crate::{
         mail::{ARCHIVE, INBOX, SPAM, TRASH},
@@ -1849,5 +1901,12 @@ mod tests {
         assert_eq!(selected, HashSet::from([1, 2, 3, 9]));
         set_visible_selection(&mut selected, &[1, 2, 3], false);
         assert!(selected.is_empty());
+    }
+
+    #[test]
+    fn bulk_toggle_targets_enable_mixed_or_inactive_statuses() {
+        assert!(bulk_toggle_target([false, false]));
+        assert!(bulk_toggle_target([true, false]));
+        assert!(!bulk_toggle_target([true, true]));
     }
 }
