@@ -6,7 +6,7 @@ use crate::{
     data::FOLDERS,
     icons::*,
     state::AppState,
-    theme::DARK,
+    theme::{DARK, Rgb},
     widgets::{ProfileAvatar, divider, icon},
 };
 
@@ -193,6 +193,7 @@ impl Component for AddAccountView {
         // Step content (scrollable so buttons aren't cut off)
         let step_content = if *show_provider_picker.read() {
             rect()
+                .width(Size::fill())
                 .spacing(14.)
                 .child(
                     label()
@@ -202,101 +203,133 @@ impl Component for AddAccountView {
                 )
                 .child(
                     rect()
+                        .width(Size::fill())
                         .spacing(10.)
-                        .child(provider_choice(
-                            "Gmail",
-                            GMAIL_LOGO,
-                            true,
-                            Some({
-                                let mut show_picker = show_provider_picker.clone();
-                                let mut gmail_selected = gmail_selected.clone();
-                                let mut microsoft_selected = microsoft_selected.clone();
-                                let mut icloud_selected = icloud_selected.clone();
-                                let mut host = host.clone();
-                                let mut port = port.clone();
-                                let mut smtp_host = smtp_host.clone();
-                                let mut smtp_port = smtp_port.clone();
-                                EventHandler::new(move |_| {
-                                    gmail_selected.set(true);
-                                    microsoft_selected.set(false);
-                                    icloud_selected.set(false);
-                                    host.set("imap.gmail.com".to_string());
-                                    port.set("993".to_string());
-                                    smtp_host.set("smtp.gmail.com".to_string());
-                                    smtp_port.set("465".to_string());
-                                    show_picker.set(false);
-                                })
-                            }),
-                        ))
-                        .child(provider_choice(
-                            "Outlook",
-                            OUTLOOK_LOGO,
-                            true,
-                            Some({
-                                let mut show_picker = show_provider_picker.clone();
-                                let mut gmail_selected = gmail_selected.clone();
-                                let mut microsoft_selected = microsoft_selected.clone();
-                                let mut icloud_selected = icloud_selected.clone();
-                                let mut host = host.clone();
-                                let mut port = port.clone();
-                                let mut smtp_host = smtp_host.clone();
-                                let mut smtp_port = smtp_port.clone();
-                                EventHandler::new(move |_| {
-                                    gmail_selected.set(false);
-                                    microsoft_selected.set(true);
-                                    icloud_selected.set(false);
-                                    host.set("outlook.office365.com".to_string());
-                                    port.set("993".to_string());
-                                    smtp_host.set("smtp-mail.outlook.com".to_string());
-                                    smtp_port.set("587".to_string());
-                                    show_picker.set(false);
-                                })
-                            }),
-                        ))
-                        .child(provider_choice(
-                            "iCloud",
-                            ICLOUD_LOGO,
-                            true,
-                            Some({
-                                let mut show_picker = show_provider_picker.clone();
-                                let mut gmail_selected = gmail_selected.clone();
-                                let mut microsoft_selected = microsoft_selected.clone();
-                                let mut icloud_selected = icloud_selected.clone();
-                                let mut host = host.clone();
-                                let mut port = port.clone();
-                                let mut smtp_host = smtp_host.clone();
-                                let mut smtp_port = smtp_port.clone();
-                                EventHandler::new(move |_| {
-                                    gmail_selected.set(false);
-                                    microsoft_selected.set(false);
-                                    icloud_selected.set(true);
-                                    host.set("imap.mail.me.com".to_string());
-                                    port.set("993".to_string());
-                                    smtp_host.set("smtp.mail.me.com".to_string());
-                                    smtp_port.set("587".to_string());
-                                    show_picker.set(false);
-                                })
-                            }),
-                        ))
-                        .child(provider_choice("Yahoo", YAHOO_LOGO, false, None))
-                        .child(provider_choice("Fastmail", FASTMAIL_LOGO, false, None))
-                        .child(provider_choice(
-                            "Other (IMAP / SMTP)",
-                            MAIL,
-                            true,
-                            Some({
-                                let mut show_picker = show_provider_picker.clone();
-                                let mut gmail_selected = gmail_selected.clone();
-                                let mut microsoft_selected = microsoft_selected.clone();
-                                let mut icloud_selected = icloud_selected.clone();
-                                EventHandler::new(move |_| {
-                                    gmail_selected.set(false);
-                                    microsoft_selected.set(false);
-                                    icloud_selected.set(false);
-                                    show_picker.set(false);
-                                })
-                            }),
-                        )),
+                        .child(
+                            rect()
+                                .horizontal()
+                                .width(Size::fill())
+                                .content(Content::Flex)
+                                .spacing(10.)
+                                .child(provider_choice(
+                                    "Gmail",
+                                    GMAIL_LOGO,
+                                    true,
+                                    Some((234, 67, 53)),
+                                    Some({
+                                        let mut show_picker = show_provider_picker.clone();
+                                        let mut gmail_selected = gmail_selected.clone();
+                                        let mut microsoft_selected = microsoft_selected.clone();
+                                        let mut icloud_selected = icloud_selected.clone();
+                                        let mut host = host.clone();
+                                        let mut port = port.clone();
+                                        let mut smtp_host = smtp_host.clone();
+                                        let mut smtp_port = smtp_port.clone();
+                                        EventHandler::new(move |_| {
+                                            gmail_selected.set(true);
+                                            microsoft_selected.set(false);
+                                            icloud_selected.set(false);
+                                            host.set("imap.gmail.com".to_string());
+                                            port.set("993".to_string());
+                                            smtp_host.set("smtp.gmail.com".to_string());
+                                            smtp_port.set("465".to_string());
+                                            show_picker.set(false);
+                                        })
+                                    }),
+                                ))
+                                .child(provider_choice(
+                                    "Outlook",
+                                    OUTLOOK_LOGO,
+                                    true,
+                                    Some((0, 120, 212)),
+                                    Some({
+                                        let mut show_picker = show_provider_picker.clone();
+                                        let mut gmail_selected = gmail_selected.clone();
+                                        let mut microsoft_selected = microsoft_selected.clone();
+                                        let mut icloud_selected = icloud_selected.clone();
+                                        let mut host = host.clone();
+                                        let mut port = port.clone();
+                                        let mut smtp_host = smtp_host.clone();
+                                        let mut smtp_port = smtp_port.clone();
+                                        EventHandler::new(move |_| {
+                                            gmail_selected.set(false);
+                                            microsoft_selected.set(true);
+                                            icloud_selected.set(false);
+                                            host.set("outlook.office365.com".to_string());
+                                            port.set("993".to_string());
+                                            smtp_host.set("smtp-mail.outlook.com".to_string());
+                                            smtp_port.set("587".to_string());
+                                            show_picker.set(false);
+                                        })
+                                    }),
+                                )),
+                        )
+                        .child(
+                            rect()
+                                .horizontal()
+                                .width(Size::fill())
+                                .content(Content::Flex)
+                                .spacing(10.)
+                                .child(provider_choice(
+                                    "iCloud",
+                                    ICLOUD_LOGO,
+                                    true,
+                                    Some((0, 122, 255)),
+                                    Some({
+                                        let mut show_picker = show_provider_picker.clone();
+                                        let mut gmail_selected = gmail_selected.clone();
+                                        let mut microsoft_selected = microsoft_selected.clone();
+                                        let mut icloud_selected = icloud_selected.clone();
+                                        let mut host = host.clone();
+                                        let mut port = port.clone();
+                                        let mut smtp_host = smtp_host.clone();
+                                        let mut smtp_port = smtp_port.clone();
+                                        EventHandler::new(move |_| {
+                                            gmail_selected.set(false);
+                                            microsoft_selected.set(false);
+                                            icloud_selected.set(true);
+                                            host.set("imap.mail.me.com".to_string());
+                                            port.set("993".to_string());
+                                            smtp_host.set("smtp.mail.me.com".to_string());
+                                            smtp_port.set("587".to_string());
+                                            show_picker.set(false);
+                                        })
+                                    }),
+                                ))
+                                .child(provider_choice("Yahoo", YAHOO_LOGO, false, None, None)),
+                        )
+                        .child(
+                            rect()
+                                .horizontal()
+                                .width(Size::fill())
+                                .content(Content::Flex)
+                                .spacing(10.)
+                                .child(provider_choice(
+                                    "Fastmail",
+                                    FASTMAIL_LOGO,
+                                    false,
+                                    None,
+                                    None,
+                                ))
+                                .child(provider_choice(
+                                    "Other (IMAP / SMTP)",
+                                    MAIL,
+                                    true,
+                                    Some(DARK.accent),
+                                    Some({
+                                        let mut show_picker = show_provider_picker.clone();
+                                        let mut gmail_selected = gmail_selected.clone();
+                                        let mut microsoft_selected = microsoft_selected.clone();
+                                        let mut icloud_selected = icloud_selected.clone();
+                                        EventHandler::new(move |_| {
+                                            gmail_selected.set(false);
+                                            microsoft_selected.set(false);
+                                            icloud_selected.set(false);
+                                            show_picker.set(false);
+                                        })
+                                    }),
+                                )),
+                        ),
                 )
         } else {
             match *current_step.read() {
@@ -1649,60 +1682,94 @@ fn provider_choice(
     title: &'static str,
     logo: &'static [u8],
     enabled: bool,
+    hover_tint: Option<Rgb>,
     on_press: Option<EventHandler<Event<PressEventData>>>,
-) -> Rect {
-    let choice = rect()
-        .width(Size::fill())
-        .height(Size::px(68.))
-        .padding((12., 16., 12., 16.))
-        .corner_radius(10.)
-        .background(crate::grain::panel())
-        .border(Border::new().fill(DARK.divider).width(1.))
-        .horizontal()
-        .content(Content::Flex)
-        .cross_align(Alignment::Center)
-        .spacing(12.)
-        .child(
-            rect()
-                .width(Size::px(30.))
-                .height(Size::px(30.))
-                .center()
-                .child(
-                    SvgViewer::new(logo)
-                        .key(title)
-                        .width(Size::px(26.))
-                        .height(Size::px(26.))
-                        .show_loader(false),
-                ),
-        )
-        .child(
-            rect()
-                .width(Size::flex(1.))
+) -> ProviderChoice {
+    ProviderChoice {
+        title,
+        logo,
+        enabled,
+        hover_tint,
+        on_press,
+    }
+}
+
+#[derive(PartialEq)]
+struct ProviderChoice {
+    title: &'static str,
+    logo: &'static [u8],
+    enabled: bool,
+    hover_tint: Option<Rgb>,
+    on_press: Option<EventHandler<Event<PressEventData>>>,
+}
+
+impl Component for ProviderChoice {
+    fn render(&self) -> impl IntoElement {
+        let mut hovering = use_state(|| false);
+        let mut name = rect()
+            .width(Size::flex(1.))
+            .child(
+                label()
+                    .text(self.title)
+                    .color(if self.enabled { DARK.text } else { DARK.muted })
+                    .font_size(14.),
+            );
+        if !self.enabled {
+            name = name
                 .spacing(2.)
                 .child(
                     label()
-                        .text(title)
-                        .color(if enabled { DARK.text } else { DARK.muted })
-                        .font_size(14.),
-                )
-                .child(
-                    label()
-                        .text(if enabled { "" } else { "Coming soon" })
+                        .text("Coming soon")
                         .color(DARK.muted)
                         .font_size(10.),
-                ),
-        );
-
-    if enabled {
-        if let Some(handler) = on_press {
-            choice
-                .cursor(freya::winit::window::CursorIcon::Pointer)
-                .on_press(handler)
-        } else {
-            choice
+                );
         }
-    } else {
-        choice.cursor(freya::winit::window::CursorIcon::Default)
+
+        let choice = rect()
+            .width(Size::flex(1.))
+            .height(Size::px(68.))
+            .padding((12., 16., 12., 16.))
+            .corner_radius(10.)
+            .background(if hovering() {
+                self.hover_tint
+                    .map(crate::grain::provider_hover)
+                    .unwrap_or_else(crate::grain::panel)
+            } else {
+                crate::grain::panel()
+            })
+            .border(Border::new().fill(DARK.divider).width(1.))
+            .horizontal()
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(12.)
+            .child(
+                rect()
+                    .width(Size::px(30.))
+                    .height(Size::px(30.))
+                    .center()
+                    .child(
+                        SvgViewer::new(self.logo)
+                            .key(self.title)
+                            .width(Size::px(26.))
+                            .height(Size::px(26.))
+                            .show_loader(false),
+                    ),
+            )
+            .child(name);
+
+        if self.enabled {
+            if let Some(handler) = self.on_press.clone() {
+                choice
+                    .cursor(freya::winit::window::CursorIcon::Pointer)
+                    .on_pointer_enter(move |_| hovering.set(true))
+                    .on_pointer_leave(move |_| hovering.set(false))
+                    .on_press(handler)
+            } else {
+                choice
+            }
+        } else {
+            choice.cursor(freya::winit::window::CursorIcon::Default)
+        }
     }
 }
 

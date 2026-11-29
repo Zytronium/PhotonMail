@@ -118,6 +118,7 @@ thread_local! {
     static SURFACE: RefCell<HashMap<u32, Fill>> = RefCell::new(HashMap::new());
     static TITLEBAR: RefCell<HashMap<u32, Fill>> = RefCell::new(HashMap::new());
     static HOVER: RefCell<HashMap<u32, Fill>> = RefCell::new(HashMap::new());
+    static PROVIDER_HOVER: RefCell<HashMap<(usize, u16, Rgb), Fill>> = RefCell::new(HashMap::new());
     static SELECTED: RefCell<HashMap<u32, Fill>> = RefCell::new(HashMap::new());
     static CLOSE_HOVER: RefCell<HashMap<u32, Fill>> = RefCell::new(HashMap::new());
     static DIALOG: RefCell<HashMap<u32, Fill>> = RefCell::new(HashMap::new());
@@ -163,6 +164,30 @@ pub fn titlebar() -> Fill {
 /// Hovered / secondary-button background.
 pub fn hover() -> Fill {
     HOVER.with(|cache| fill(cache, DARK.hover))
+}
+
+/// Provider-card hover background, tinted toward the provider's brand color.
+pub fn provider_hover(tint: Rgb) -> Fill {
+    let strength = STRENGTH.load(Ordering::Relaxed);
+    let key = (current_palette_index(), strength, tint);
+    PROVIDER_HOVER.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| {
+                let blend = |base: u8, tint: u8| {
+                    ((base as u16 * 72 + tint as u16 * 28) / 100) as u8
+                };
+                let base = (
+                    blend(DARK.panel.0, tint.0),
+                    blend(DARK.panel.1, tint.1),
+                    blend(DARK.panel.2, tint.2),
+                );
+                let (top, bottom) = gradient(base);
+                build(top, bottom, grain_amount(f32::from(strength) / 100.0))
+            })
+            .clone()
+    })
 }
 
 /// Selected row background.
