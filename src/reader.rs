@@ -41,10 +41,7 @@ impl Component for Reader {
             View::AddAccount | View::Preferences | View::Settings(_) | View::EditAccount(_)
         );
 
-        let mut col = rect()
-            .content(Content::Flex)
-            .spacing(16.)
-            .padding(10.);
+        let mut col = rect().content(Content::Flex).spacing(16.).padding(10.);
 
         // Back button when in a sub-view (not for Compose, which has its own close)
         if show_back {
@@ -787,11 +784,58 @@ impl Component for MailView {
                     }
                 };
 
-                let mut col = rect()
-                    .height(Size::fill())
-                    .spacing(16.)
-                    .child(header)
-                    .child(actions);
+                let mailing_list_banner = if m.mailing_list {
+                    let mut banner = rect()
+                        .width(Size::fill())
+                        .padding((10., 12., 10., 12.))
+                        .corner_radius(8.)
+                        .background(DARK.panel)
+                        .horizontal()
+                        .content(Content::Flex)
+                        .cross_align(Alignment::Center)
+                        .spacing(12.)
+                        .child(
+                            label()
+                                .text("This message is from a mailing list.")
+                                .color(DARK.text)
+                                .font_size(12.),
+                        );
+
+                    if let Some(unsubscribe_url) = m.unsubscribe_url.clone() {
+                        let mut link_url = state.link_dialog_url.clone();
+                        let mut link_sender = state.link_dialog_sender.clone();
+                        let mut link_open = state.link_dialog_open.clone();
+                        let sender = m.from_email.clone();
+                        banner = banner.child(rect().width(Size::flex(1.))).child(
+                            rect()
+                                .padding((6., 10., 6., 10.))
+                                .corner_radius(6.)
+                                .background(DARK.accent)
+                                .cursor(CursorIcon::Pointer)
+                                .on_press(move |_| {
+                                    link_url.set(unsubscribe_url.clone());
+                                    link_sender.set(sender.clone());
+                                    link_open.set(true);
+                                })
+                                .child(
+                                    label()
+                                        .text("Unsubscribe")
+                                        .color(DARK.accent_text)
+                                        .font_size(12.),
+                                ),
+                        );
+                    }
+                    Some(banner)
+                } else {
+                    None
+                };
+
+                let mut col = rect().height(Size::fill()).spacing(16.);
+
+                if let Some(mailing_list_banner) = mailing_list_banner {
+                    col = col.child(mailing_list_banner);
+                }
+                col = col.child(header).child(actions);
 
                 if let Some(details_panel) = details_panel {
                     col = col.child(details_panel);

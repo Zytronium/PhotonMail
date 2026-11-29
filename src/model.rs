@@ -96,6 +96,8 @@ pub struct Mail {
     pub bcc_email: String,
     /// Reply-To addresses, comma-separated; empty when the sender set none.
     pub reply_to: String,
+    pub mailing_list: bool,
+    pub unsubscribe_url: Option<String>,
     pub subject: String,
     pub preview: String,
     pub body: BodyState,
@@ -187,6 +189,8 @@ impl Store {
                 cc_email: String::new(),
                 bcc_email: String::new(),
                 reply_to: String::new(),
+                mailing_list: false,
+                unsubscribe_url: None,
                 subject: m.subject.to_string(),
                 preview: m.preview.to_string(),
                 body: BodyState::Loaded {
@@ -372,6 +376,11 @@ impl Store {
                             attachments,
                             references,
                         }) => {
+                            let body_unsubscribe_url = if content_type == MailContentType::Html {
+                                crate::mail::parse::body_unsubscribe_url(&text)
+                            } else {
+                                None
+                            };
                             self.body_cache_clock = self.body_cache_clock.wrapping_add(1);
                             let stamp = self.body_cache_clock;
                             let m = &mut self.mails[i];
@@ -385,6 +394,12 @@ impl Store {
                             };
                             m.attachments = attachments;
                             m.references = references;
+                            if let Some(url) = body_unsubscribe_url {
+                                m.mailing_list = true;
+                                if m.unsubscribe_url.is_none() {
+                                    m.unsubscribe_url = Some(url);
+                                }
+                            }
                             m.body_cache_stamp = stamp;
                             self.enforce_body_cache_budget();
                         }
@@ -459,6 +474,10 @@ impl Store {
             m.cc_email = row.cc_emails.join(", ");
             m.bcc_email = row.bcc_emails.join(", ");
             m.reply_to = row.reply_to;
+            m.mailing_list |= row.mailing_list;
+            if row.unsubscribe_url.is_some() {
+                m.unsubscribe_url = row.unsubscribe_url;
+            }
             m.subject = row.subject;
             m.date = fmt_date(row.ts);
             m.ts = row.ts;
@@ -487,6 +506,8 @@ impl Store {
             cc_email: row.cc_emails.join(", "),
             bcc_email: row.bcc_emails.join(", "),
             reply_to: row.reply_to,
+            mailing_list: row.mailing_list,
+            unsubscribe_url: row.unsubscribe_url,
             subject: row.subject,
             preview: String::new(),
             body: BodyState::NotLoaded,
@@ -530,9 +551,19 @@ impl Store {
             if self.index.contains_key(&key) {
                 continue;
             }
+            let mut mailing_list = cached.mailing_list;
+            let mut unsubscribe_url = cached.unsubscribe_url;
             let (body, attachments) = match cached.body {
                 Some(body) => {
                     self.body_cache_clock = self.body_cache_clock.wrapping_add(1);
+                    if body.content_type == MailContentType::Html
+                        && let Some(url) = crate::mail::parse::body_unsubscribe_url(&body.text)
+                    {
+                        mailing_list = true;
+                        if unsubscribe_url.is_none() {
+                            unsubscribe_url = Some(url);
+                        }
+                    }
                     let attachments = body
                         .attachments
                         .into_iter()
@@ -568,6 +599,8 @@ impl Store {
                 cc_email: cached.cc_email,
                 bcc_email: cached.bcc_email,
                 reply_to: cached.reply_to,
+                mailing_list,
+                unsubscribe_url,
                 subject: cached.subject,
                 preview: cached.preview,
                 body,
@@ -657,6 +690,8 @@ impl Store {
                     cc_email: mail.cc_email.clone(),
                     bcc_email: mail.bcc_email.clone(),
                     reply_to: mail.reply_to.clone(),
+                    mailing_list: mail.mailing_list,
+                    unsubscribe_url: mail.unsubscribe_url.clone(),
                     subject: mail.subject.clone(),
                     preview: mail.preview.clone(),
                     body,
@@ -771,6 +806,8 @@ mod tests {
             cc_emails: Vec::new(),
             bcc_emails: Vec::new(),
             reply_to: String::new(),
+            mailing_list: false,
+            unsubscribe_url: None,
         }
     }
 
@@ -842,6 +879,8 @@ mod tests {
         let mut source = store_with_idle_account();
         let mut header = row(5);
         header.starred = true;
+        header.mailing_list = true;
+        header.unsubscribe_url = Some("https://example.test/unsubscribe".to_string());
         source.upsert(0, 0, header);
         let mut cached_body = body("cached body");
         cached_body.source = Arc::from(&b"raw message source"[..]);
@@ -866,6 +905,11 @@ mod tests {
         assert_eq!(restored.mails.len(), 1);
         assert_eq!(restored.mails[0].subject, "Message 5");
         assert!(restored.mails[0].starred);
+        assert!(restored.mails[0].mailing_list);
+        assert_eq!(
+            restored.mails[0].unsubscribe_url.as_deref(),
+            Some("https://example.test/unsubscribe")
+        );
         assert!(matches!(
             &restored.mails[0].body,
             BodyState::Loaded { text, .. } if text.as_ref() == "cached body"
@@ -877,6 +921,40 @@ mod tests {
         assert_eq!(
             restored.mails[0].attachments[0].data.as_deref(),
             Some(&b"data"[..])
+        );
+    }
+
+    #[test]
+    fn body_unsubscribe_link_marks_mail_and_is_recovered_from_older_cache() {
+        let mut source = store_with_idle_account();
+        source.upsert(0, 0, row(6));
+        source.apply(Event::Body {
+            account: 0,
+            folder: 0,
+            uid: 6,
+            result: Ok(BodyData {
+                content_type: MailContentType::Html,
+                text: Arc::from(r#"<a href="https://example.test/unsubscribe">Unsubscribe</a>"#),
+                ..body("")
+            }),
+        });
+
+        assert!(source.mails[0].mailing_list);
+        assert_eq!(
+            source.mails[0].unsubscribe_url.as_deref(),
+            Some("https://example.test/unsubscribe")
+        );
+
+        let mut cache = source.cache_snapshot();
+        cache.emails[0].mailing_list = false;
+        cache.emails[0].unsubscribe_url = None;
+        let mut restored = store_with_idle_account();
+        restored.restore_cache(cache, &HashSet::new(), &HashSet::new());
+
+        assert!(restored.mails[0].mailing_list);
+        assert_eq!(
+            restored.mails[0].unsubscribe_url.as_deref(),
+            Some("https://example.test/unsubscribe")
         );
     }
 

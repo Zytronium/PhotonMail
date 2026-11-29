@@ -76,6 +76,10 @@ pub struct HeaderRow {
     /// Reply-To addresses, comma-separated. Empty when the header is absent, and always
     /// empty in Sent/Drafts (where it would just point back at the user).
     pub reply_to: String,
+    /// Whether RFC mailing-list headers were present.
+    pub mailing_list: bool,
+    /// Safe URI from the `List-Unsubscribe` header, if one was advertised.
+    pub unsubscribe_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

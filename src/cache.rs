@@ -33,6 +33,10 @@ pub(crate) struct CachedEmail {
     pub cc_email: String,
     pub bcc_email: String,
     pub reply_to: String,
+    #[serde(default)]
+    pub mailing_list: bool,
+    #[serde(default)]
+    pub unsubscribe_url: Option<String>,
     pub subject: String,
     pub preview: String,
     pub body: Option<CachedBody>,

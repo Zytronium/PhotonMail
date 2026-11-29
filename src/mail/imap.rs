@@ -608,7 +608,11 @@ fn address_emails(addresses: Option<&Address<'_>>) -> Vec<String> {
 
 fn header_row(f: &Fetch, sent_like: bool) -> Option<HeaderRow> {
     let uid = f.uid?;
-    let headers = f.header().and_then(parse_message_headers);
+    let raw_headers = f.header();
+    let headers = raw_headers.and_then(parse_message_headers);
+    let (mailing_list, unsubscribe_url) = raw_headers
+        .map(parse::mailing_list_metadata)
+        .unwrap_or_default();
 
     let subject = headers
         .as_ref()
@@ -692,6 +696,8 @@ fn header_row(f: &Fetch, sent_like: bool) -> Option<HeaderRow> {
         cc_emails,
         bcc_emails,
         reply_to,
+        mailing_list,
+        unsubscribe_url,
     })
 }
 
