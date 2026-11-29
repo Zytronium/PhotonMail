@@ -82,6 +82,7 @@ impl Component for AddAccountView {
         let gmail_selected = use_state(|| false);
         let microsoft_selected = use_state(|| false);
         let icloud_selected = use_state(|| false);
+        let yahoo_selected = use_state(|| false);
         let gmail_authenticating = use_state(|| false);
         let gmail_auth_status = use_state(String::new);
         let microsoft_authenticating = use_state(|| false);
@@ -221,6 +222,7 @@ impl Component for AddAccountView {
                                         let mut gmail_selected = gmail_selected.clone();
                                         let mut microsoft_selected = microsoft_selected.clone();
                                         let mut icloud_selected = icloud_selected.clone();
+                                        let mut yahoo_selected = yahoo_selected.clone();
                                         let mut host = host.clone();
                                         let mut port = port.clone();
                                         let mut smtp_host = smtp_host.clone();
@@ -229,6 +231,7 @@ impl Component for AddAccountView {
                                             gmail_selected.set(true);
                                             microsoft_selected.set(false);
                                             icloud_selected.set(false);
+                                            yahoo_selected.set(false);
                                             host.set("imap.gmail.com".to_string());
                                             port.set("993".to_string());
                                             smtp_host.set("smtp.gmail.com".to_string());
@@ -247,6 +250,7 @@ impl Component for AddAccountView {
                                         let mut gmail_selected = gmail_selected.clone();
                                         let mut microsoft_selected = microsoft_selected.clone();
                                         let mut icloud_selected = icloud_selected.clone();
+                                        let mut yahoo_selected = yahoo_selected.clone();
                                         let mut host = host.clone();
                                         let mut port = port.clone();
                                         let mut smtp_host = smtp_host.clone();
@@ -255,6 +259,7 @@ impl Component for AddAccountView {
                                             gmail_selected.set(false);
                                             microsoft_selected.set(true);
                                             icloud_selected.set(false);
+                                            yahoo_selected.set(false);
                                             host.set("outlook.office365.com".to_string());
                                             port.set("993".to_string());
                                             smtp_host.set("smtp-mail.outlook.com".to_string());
@@ -280,6 +285,7 @@ impl Component for AddAccountView {
                                         let mut gmail_selected = gmail_selected.clone();
                                         let mut microsoft_selected = microsoft_selected.clone();
                                         let mut icloud_selected = icloud_selected.clone();
+                                        let mut yahoo_selected = yahoo_selected.clone();
                                         let mut host = host.clone();
                                         let mut port = port.clone();
                                         let mut smtp_host = smtp_host.clone();
@@ -288,6 +294,7 @@ impl Component for AddAccountView {
                                             gmail_selected.set(false);
                                             microsoft_selected.set(false);
                                             icloud_selected.set(true);
+                                            yahoo_selected.set(false);
                                             host.set("imap.mail.me.com".to_string());
                                             port.set("993".to_string());
                                             smtp_host.set("smtp.mail.me.com".to_string());
@@ -296,7 +303,34 @@ impl Component for AddAccountView {
                                         })
                                     }),
                                 ))
-                                .child(provider_choice("Yahoo", YAHOO_LOGO, false, None, None)),
+                                .child(provider_choice(
+                                    "Yahoo",
+                                    YAHOO_LOGO,
+                                    true,
+                                    Some((96, 7, 180)),
+                                    Some({
+                                        let mut show_picker = show_provider_picker.clone();
+                                        let mut gmail_selected = gmail_selected.clone();
+                                        let mut microsoft_selected = microsoft_selected.clone();
+                                        let mut icloud_selected = icloud_selected.clone();
+                                        let mut yahoo_selected = yahoo_selected.clone();
+                                        let mut host = host.clone();
+                                        let mut port = port.clone();
+                                        let mut smtp_host = smtp_host.clone();
+                                        let mut smtp_port = smtp_port.clone();
+                                        EventHandler::new(move |_| {
+                                            gmail_selected.set(false);
+                                            microsoft_selected.set(false);
+                                            icloud_selected.set(false);
+                                            yahoo_selected.set(true);
+                                            host.set("imap.mail.yahoo.com".to_string());
+                                            port.set("993".to_string());
+                                            smtp_host.set("smtp.mail.yahoo.com".to_string());
+                                            smtp_port.set("465".to_string());
+                                            show_picker.set(false);
+                                        })
+                                    }),
+                                )),
                         )
                         .child(
                             rect()
@@ -321,10 +355,12 @@ impl Component for AddAccountView {
                                         let mut gmail_selected = gmail_selected.clone();
                                         let mut microsoft_selected = microsoft_selected.clone();
                                         let mut icloud_selected = icloud_selected.clone();
+                                        let mut yahoo_selected = yahoo_selected.clone();
                                         EventHandler::new(move |_| {
                                             gmail_selected.set(false);
                                             microsoft_selected.set(false);
                                             icloud_selected.set(false);
+                                            yahoo_selected.set(false);
                                             show_picker.set(false);
                                         })
                                     }),
@@ -522,6 +558,44 @@ impl Component for AddAccountView {
                                             .font_size(12.),
                                     ),
                             );
+                    } else if *yahoo_selected.read() {
+                        fields = fields
+                            .child(
+                                label()
+                                    .text("Yahoo Mail uses an app password for third-party mail clients. Generate one in Yahoo Account Security, then use it below.")
+                                    .color(DARK.muted)
+                                    .font_size(12.),
+                            )
+                            .child(AddAccountFormField {
+                                label: "Yahoo email address",
+                                placeholder: "you@yahoo.com",
+                                value: email.clone(),
+                                secret: false,
+                            })
+                            .child(AddAccountFormField {
+                                label: "Yahoo app password",
+                                placeholder: "App password",
+                                value: password.clone(),
+                                secret: true,
+                            })
+                            .child(
+                                rect()
+                                    .padding((6., 12., 6., 12.))
+                                    .corner_radius(6.)
+                                    .background(crate::grain::hover())
+                                    .cursor(freya::winit::window::CursorIcon::Pointer)
+                                    .on_press(move |_| {
+                                        let _ = open::that(
+                                            "https://login.yahoo.com/account/security",
+                                        );
+                                    })
+                                    .child(
+                                        label()
+                                            .text("Create an app password in Yahoo Account Security")
+                                            .color(DARK.accent)
+                                            .font_size(12.),
+                                    ),
+                            );
                     } else {
                         fields = fields
                         .child(AddAccountFormField {
@@ -681,6 +755,8 @@ impl Component for AddAccountView {
                                         "Microsoft OAuth 2.0".to_string()
                                     } else if *icloud_selected.read() {
                                         "iCloud app-specific password".to_string()
+                                    } else if *yahoo_selected.read() {
+                                        "Yahoo app password".to_string()
                                     } else {
                                         "Password / OAuth token".to_string()
                                     },
@@ -1706,14 +1782,67 @@ struct ProviderChoice {
 impl Component for ProviderChoice {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
-        let mut name = rect()
-            .width(Size::flex(1.))
+        let mut show_yahoo_warning = use_state(|| false);
+        let mut title_row = rect()
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(5.)
             .child(
                 label()
                     .text(self.title)
                     .color(if self.enabled { DARK.text } else { DARK.muted })
                     .font_size(14.),
             );
+        if self.title == "Yahoo" {
+            let mut warning_icon = rect()
+                .width(Size::px(16.))
+                .height(Size::px(16.))
+                .center()
+                .on_pointer_enter({
+                    let mut show_warning = show_yahoo_warning.clone();
+                    move |_| show_warning.set(true)
+                })
+                .on_pointer_leave({
+                    let mut show_warning = show_yahoo_warning.clone();
+                    move |_| show_warning.set(false)
+                })
+                .child(
+                    rect()
+                        .width(Size::px(13.))
+                        .height(Size::px(13.))
+                        .corner_radius(7.)
+                        .background(DARK.warning)
+                        .center()
+                        .child(
+                            label()
+                                .text("!")
+                                .color(DARK.panel)
+                                .font_size(10.)
+                                .font_weight(FontWeight::BOLD),
+                        ),
+                );
+            if show_yahoo_warning() {
+                warning_icon = warning_icon.child(
+                    rect()
+                        .layer(Layer::Overlay)
+                        .position(Position::new_absolute().top(20.).left(0.))
+                        .width(Size::px(230.))
+                        .padding(8.)
+                        .corner_radius(6.)
+                        .background(DARK.panel)
+                        .child(
+                            label()
+                                .text("Yahoo is untested in Photon Mail due to technical difficulties. It will be tested and fully functional before the end of 2026.")
+                                .color(DARK.text)
+                                .font_size(11.),
+                        ),
+                );
+            }
+            title_row = title_row.child(warning_icon);
+        }
+        let mut name = rect()
+            .width(Size::flex(1.))
+            .child(title_row);
         if !self.enabled {
             name = name
                 .spacing(2.)

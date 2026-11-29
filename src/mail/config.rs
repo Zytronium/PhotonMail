@@ -848,6 +848,27 @@ mod tests {
     }
 
     #[test]
+    fn yahoo_mail_domains_use_yahoo_imap_and_smtp_servers() {
+        for domain in [
+            "yahoo.com",
+            "yahoo.co.uk",
+            "yahoo.ca",
+            "yahoo.de",
+            "yahoo.fr",
+            "yahoo.in",
+            "yahoo.co.id",
+            "yahoo.com.au",
+            "ymail.com",
+        ] {
+            let settings = discover_settings(&format!("user@{domain}")).unwrap();
+            assert_eq!(settings.imap.host, "imap.mail.yahoo.com");
+            assert_eq!(settings.imap.port, 993);
+            assert_eq!(settings.smtp.host, "smtp.mail.yahoo.com");
+            assert_eq!(settings.smtp.port, 465);
+        }
+    }
+
+    #[test]
     fn icloud_domains_use_apple_mail_servers() {
         for domain in ["icloud.com", "me.com", "mac.com"] {
             let settings = discover_settings(&format!("user@{domain}")).unwrap();
