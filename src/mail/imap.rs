@@ -67,6 +67,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(20 * 60); // servers may drop IDLE at 30 min
 const REFRESH_AFTER: Duration = Duration::from_secs(20);
+// Apple does not publish an IMAP polling interval; keep scheduled iCloud sync conservative.
+const ICLOUD_MIN_AUTO_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Newest messages fetched first, so the list paints quickly.
 const FIRST_PAGE: u32 = 50;
@@ -430,6 +432,29 @@ impl Authenticator for Xoauth2Authenticator {
     }
 }
 
+async fn login_icloud(
+    client: async_imap::Client<tokio_rustls::client::TlsStream<TcpStream>>,
+    cfg: &AccountConfig,
+    password: &str,
+) -> Res<Session> {
+    let short_username = cfg.username.split('@').next().unwrap_or(&cfg.username);
+    let full_username = cfg.email.as_str();
+    let first = timeout(IO_TIMEOUT, client.login(short_username, password)).await;
+    match first {
+        Ok(Ok(session)) => Ok(session),
+        Ok(Err((_, client))) => {
+            match timeout(IO_TIMEOUT, client.login(full_username, password)).await {
+                Ok(Ok(session)) => Ok(session),
+                Ok(Err((error, _))) => Err(format!(
+                    "iCloud authentication failed with both IMAP usernames: {error}. Check your app-specific password; if it was revoked, create a new one, then remove and add this account again."
+                )),
+                Err(_) => Err("iCloud authentication timed out".to_string()),
+            }
+        }
+        Err(_) => Err("iCloud authentication timed out".to_string()),
+    }
+}
+
 async fn authenticate(
     client: async_imap::Client<tokio_rustls::client::TlsStream<TcpStream>>,
     cfg: &AccountConfig,
@@ -437,6 +462,9 @@ async fn authenticate(
     account_id: Option<&str>,
 ) -> Res<Session> {
     let oauth_token = super::oauth::access_token(secret, account_id).await?;
+    if oauth_token.is_none() && config::is_icloud_host(&cfg.host) {
+        return login_icloud(client, cfg, secret).await;
+    }
     let auth = if let Some(token) = oauth_token {
         timeout(
             IO_TIMEOUT,
@@ -671,15 +699,27 @@ fn header_row(f: &Fetch, sent_like: bool) -> Option<HeaderRow> {
 // Worker
 // ---------------------------------------------------------------------------
 
-fn make_auto_sync_timer(interval: Option<Duration>) -> Option<tokio::time::Interval> {
+fn effective_auto_sync_interval(interval: Option<Duration>, is_icloud: bool) -> Option<Duration> {
     interval
         .filter(|interval| !interval.is_zero())
         .map(|interval| {
-            let mut timer =
-                tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            timer
+            if is_icloud {
+                interval.max(ICLOUD_MIN_AUTO_SYNC_INTERVAL)
+            } else {
+                interval
+            }
         })
+}
+
+fn make_auto_sync_timer(
+    interval: Option<Duration>,
+    is_icloud: bool,
+) -> Option<tokio::time::Interval> {
+    effective_auto_sync_interval(interval, is_icloud).map(|interval| {
+        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        timer
+    })
 }
 
 #[derive(Default)]
@@ -748,6 +788,7 @@ impl Worker {
         signals_rx: UnboundedReceiver<WorkerSignal>,
         auto_sync_interval: Option<Duration>,
     ) -> Self {
+        let auto_sync = make_auto_sync_timer(auto_sync_interval, config::is_icloud_host(&cfg.host));
         Worker {
             index,
             cfg,
@@ -764,7 +805,7 @@ impl Worker {
             has_move: false,
             has_uidplus: false,
             folders: Default::default(),
-            auto_sync: make_auto_sync_timer(auto_sync_interval),
+            auto_sync,
             busy: false,
         }
     }
@@ -959,7 +1000,8 @@ impl Worker {
                 Ok(())
             }
             WorkerCmd::SetAutoSyncInterval { interval } => {
-                self.auto_sync = make_auto_sync_timer(interval);
+                self.auto_sync =
+                    make_auto_sync_timer(interval, config::is_icloud_host(&self.cfg.host));
                 Ok(())
             }
             WorkerCmd::Refresh => {
@@ -1783,6 +1825,23 @@ mod tests {
         assert!(imap_uses_starttls(1143));
         assert!(imap_uses_starttls(143));
         assert!(!imap_uses_starttls(993));
+    }
+
+    #[test]
+    fn icloud_auto_sync_has_a_five_minute_minimum() {
+        assert_eq!(
+            effective_auto_sync_interval(Some(Duration::from_secs(5)), true),
+            Some(ICLOUD_MIN_AUTO_SYNC_INTERVAL)
+        );
+        assert_eq!(
+            effective_auto_sync_interval(Some(Duration::from_secs(600)), true),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(effective_auto_sync_interval(None, true), None);
+        assert_eq!(
+            effective_auto_sync_interval(Some(Duration::from_secs(5)), false),
+            Some(Duration::from_secs(5))
+        );
     }
 
     #[test]

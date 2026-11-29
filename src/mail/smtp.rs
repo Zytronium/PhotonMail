@@ -57,6 +57,14 @@ pub(super) fn resolve_smtp(cfg: &AccountConfig) -> Option<(String, u16)> {
     Some((format!("smtp.{imap}"), port))
 }
 
+fn smtp_username(cfg: &AccountConfig) -> &str {
+    if super::config::is_icloud_host(&cfg.host) {
+        &cfg.email
+    } else {
+        &cfg.username
+    }
+}
+
 // -------- header handling --------
 
 /// Split a raw message into (unfolded headers, body). Only the header block is
@@ -143,7 +151,7 @@ pub async fn send_email(cfg: &AccountConfig, password: &str, raw: &str) -> Resul
 
     let oauth_token = super::oauth::access_token(password, Some(&cfg.id)).await?;
     let creds = Credentials::new(
-        cfg.username.clone(),
+        smtp_username(cfg).to_string(),
         oauth_token.clone().unwrap_or_else(|| password.to_string()),
     );
     let mechanisms = if oauth_token.is_some() {
@@ -257,5 +265,22 @@ mod tests {
         assert_eq!(unique.len(), 2);
         assert_eq!(unique[0].to_string(), "alice@example.com");
         assert_eq!(unique[1].to_string(), "bob@example.com");
+    }
+
+    #[test]
+    fn icloud_smtp_uses_the_full_email_address() {
+        let cfg = AccountConfig {
+            id: "icloud".to_string(),
+            name: "iCloud".to_string(),
+            color: None,
+            sender_name: "Person".to_string(),
+            email: "person@icloud.com".to_string(),
+            username: "person".to_string(),
+            host: "imap.mail.me.com".to_string(),
+            port: 993,
+            smtp_host: "smtp.mail.me.com".to_string(),
+            smtp_port: 587,
+        };
+        assert_eq!(smtp_username(&cfg), "person@icloud.com");
     }
 }

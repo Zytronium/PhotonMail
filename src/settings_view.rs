@@ -517,7 +517,7 @@ impl Component for PreferencesView {
             section_title("Sync"),
             setting_label(
                 "Automatically sync",
-                "Choose how often Photon Mail checks every account.",
+                "Choose how often Photon Mail checks every account. iCloud scheduled syncs won't run more often than every five minutes.",
             ),
             option_picker(
                 state,

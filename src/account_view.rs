@@ -81,6 +81,7 @@ impl Component for AddAccountView {
         let password = use_state(String::new);
         let gmail_selected = use_state(|| false);
         let microsoft_selected = use_state(|| false);
+        let icloud_selected = use_state(|| false);
         let gmail_authenticating = use_state(|| false);
         let gmail_auth_status = use_state(String::new);
         let microsoft_authenticating = use_state(|| false);
@@ -210,6 +211,7 @@ impl Component for AddAccountView {
                                 let mut show_picker = show_provider_picker.clone();
                                 let mut gmail_selected = gmail_selected.clone();
                                 let mut microsoft_selected = microsoft_selected.clone();
+                                let mut icloud_selected = icloud_selected.clone();
                                 let mut host = host.clone();
                                 let mut port = port.clone();
                                 let mut smtp_host = smtp_host.clone();
@@ -217,6 +219,7 @@ impl Component for AddAccountView {
                                 EventHandler::new(move |_| {
                                     gmail_selected.set(true);
                                     microsoft_selected.set(false);
+                                    icloud_selected.set(false);
                                     host.set("imap.gmail.com".to_string());
                                     port.set("993".to_string());
                                     smtp_host.set("smtp.gmail.com".to_string());
@@ -233,6 +236,7 @@ impl Component for AddAccountView {
                                 let mut show_picker = show_provider_picker.clone();
                                 let mut gmail_selected = gmail_selected.clone();
                                 let mut microsoft_selected = microsoft_selected.clone();
+                                let mut icloud_selected = icloud_selected.clone();
                                 let mut host = host.clone();
                                 let mut port = port.clone();
                                 let mut smtp_host = smtp_host.clone();
@@ -240,6 +244,7 @@ impl Component for AddAccountView {
                                 EventHandler::new(move |_| {
                                     gmail_selected.set(false);
                                     microsoft_selected.set(true);
+                                    icloud_selected.set(false);
                                     host.set("outlook.office365.com".to_string());
                                     port.set("993".to_string());
                                     smtp_host.set("smtp-mail.outlook.com".to_string());
@@ -248,7 +253,31 @@ impl Component for AddAccountView {
                                 })
                             }),
                         ))
-                        .child(provider_choice("iCloud", ICLOUD_LOGO, false, None))
+                        .child(provider_choice(
+                            "iCloud",
+                            ICLOUD_LOGO,
+                            true,
+                            Some({
+                                let mut show_picker = show_provider_picker.clone();
+                                let mut gmail_selected = gmail_selected.clone();
+                                let mut microsoft_selected = microsoft_selected.clone();
+                                let mut icloud_selected = icloud_selected.clone();
+                                let mut host = host.clone();
+                                let mut port = port.clone();
+                                let mut smtp_host = smtp_host.clone();
+                                let mut smtp_port = smtp_port.clone();
+                                EventHandler::new(move |_| {
+                                    gmail_selected.set(false);
+                                    microsoft_selected.set(false);
+                                    icloud_selected.set(true);
+                                    host.set("imap.mail.me.com".to_string());
+                                    port.set("993".to_string());
+                                    smtp_host.set("smtp.mail.me.com".to_string());
+                                    smtp_port.set("587".to_string());
+                                    show_picker.set(false);
+                                })
+                            }),
+                        ))
                         .child(provider_choice("Yahoo", YAHOO_LOGO, false, None))
                         .child(provider_choice("Fastmail", FASTMAIL_LOGO, false, None))
                         .child(provider_choice(
@@ -259,9 +288,11 @@ impl Component for AddAccountView {
                                 let mut show_picker = show_provider_picker.clone();
                                 let mut gmail_selected = gmail_selected.clone();
                                 let mut microsoft_selected = microsoft_selected.clone();
+                                let mut icloud_selected = icloud_selected.clone();
                                 EventHandler::new(move |_| {
                                     gmail_selected.set(false);
                                     microsoft_selected.set(false);
+                                    icloud_selected.set(false);
                                     show_picker.set(false);
                                 })
                             }),
@@ -422,6 +453,42 @@ impl Component for AddAccountView {
                                     DARK.muted
                                 },
                             ).font_size(11.));
+                    } else if *icloud_selected.read() {
+                        fields = fields
+                            .child(
+                                label()
+                                    .text("iCloud Mail requires two-factor authentication and an app-specific password. Use your primary iCloud Mail address, not an alias.")
+                                    .color(DARK.muted)
+                                    .font_size(12.),
+                            )
+                            .child(AddAccountFormField {
+                                label: "iCloud email address",
+                                placeholder: "you@icloud.com",
+                                value: email.clone(),
+                                secret: false,
+                            })
+                            .child(AddAccountFormField {
+                                label: "App-specific password",
+                                placeholder: "xxxx-xxxx-xxxx-xxxx",
+                                value: password.clone(),
+                                secret: true,
+                            })
+                            .child(
+                                rect()
+                                    .padding((6., 12., 6., 12.))
+                                    .corner_radius(6.)
+                                    .background(crate::grain::hover())
+                                    .cursor(freya::winit::window::CursorIcon::Pointer)
+                                    .on_press(move |_| {
+                                        let _ = open::that("https://account.apple.com/");
+                                    })
+                                    .child(
+                                        label()
+                                            .text("Create an app-specific password at account.apple.com")
+                                            .color(DARK.accent)
+                                            .font_size(12.),
+                                    ),
+                            );
                     } else {
                         fields = fields
                         .child(AddAccountFormField {
@@ -579,6 +646,8 @@ impl Component for AddAccountView {
                                         "Google OAuth 2.0".to_string()
                                     } else if *microsoft_selected.read() {
                                         "Microsoft OAuth 2.0".to_string()
+                                    } else if *icloud_selected.read() {
+                                        "iCloud app-specific password".to_string()
                                     } else {
                                         "Password / OAuth token".to_string()
                                     },

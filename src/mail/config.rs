@@ -89,6 +89,10 @@ pub struct DiscoveredSettings {
     pub smtp: ServerSettings,
 }
 
+pub(crate) fn is_icloud_host(host: &str) -> bool {
+    host.trim().eq_ignore_ascii_case("imap.mail.me.com")
+}
+
 pub(crate) fn email_domain(email: &str) -> Option<&str> {
     let mut quoted = false;
     let mut escaped = false;
@@ -841,6 +845,19 @@ mod tests {
         assert_eq!(mailfence.imap.host, "imap.mailfence.com");
         assert_eq!(mailfence.smtp.host, "smtp.mailfence.com");
         assert_eq!(mailfence.smtp.port, 465);
+    }
+
+    #[test]
+    fn icloud_domains_use_apple_mail_servers() {
+        for domain in ["icloud.com", "me.com", "mac.com"] {
+            let settings = discover_settings(&format!("user@{domain}")).unwrap();
+            assert_eq!(settings.imap.host, "imap.mail.me.com");
+            assert_eq!(settings.imap.port, 993);
+            assert_eq!(settings.smtp.host, "smtp.mail.me.com");
+            assert_eq!(settings.smtp.port, 587);
+        }
+        assert!(is_icloud_host(" IMAP.MAIL.ME.COM "));
+        assert!(!is_icloud_host("imap.example.com"));
     }
 
     #[test]
