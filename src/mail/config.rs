@@ -824,9 +824,13 @@ mod tests {
         assert_eq!(microsoft_365.smtp.host, "smtp.office365.com");
         assert_eq!(microsoft_365.smtp.port, 587);
 
-        let fastmail = discover_settings("user@fastmail.com").unwrap();
-        assert_eq!(fastmail.smtp.host, "smtp.fastmail.com");
-        assert_eq!(fastmail.smtp.port, 465);
+        for domain in ["fastmail.com", "fastmail.fm"] {
+            let fastmail = discover_settings(&format!("user@{domain}")).unwrap();
+            assert_eq!(fastmail.imap.host, "imap.fastmail.com");
+            assert_eq!(fastmail.imap.port, 993);
+            assert_eq!(fastmail.smtp.host, "smtp.fastmail.com");
+            assert_eq!(fastmail.smtp.port, 465);
+        }
 
         let mailbox = discover_settings("user@mailbox.org").unwrap();
         assert_eq!(mailbox.smtp.host, "smtp.mailbox.org");

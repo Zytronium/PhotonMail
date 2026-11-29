@@ -83,6 +83,7 @@ impl Component for AddAccountView {
         let microsoft_selected = use_state(|| false);
         let icloud_selected = use_state(|| false);
         let yahoo_selected = use_state(|| false);
+        let fastmail_selected = use_state(|| false);
         let gmail_authenticating = use_state(|| false);
         let gmail_auth_status = use_state(String::new);
         let microsoft_authenticating = use_state(|| false);
@@ -223,6 +224,7 @@ impl Component for AddAccountView {
                                         let mut microsoft_selected = microsoft_selected.clone();
                                         let mut icloud_selected = icloud_selected.clone();
                                         let mut yahoo_selected = yahoo_selected.clone();
+                                        let mut fastmail_selected = fastmail_selected.clone();
                                         let mut host = host.clone();
                                         let mut port = port.clone();
                                         let mut smtp_host = smtp_host.clone();
@@ -232,6 +234,7 @@ impl Component for AddAccountView {
                                             microsoft_selected.set(false);
                                             icloud_selected.set(false);
                                             yahoo_selected.set(false);
+                                            fastmail_selected.set(false);
                                             host.set("imap.gmail.com".to_string());
                                             port.set("993".to_string());
                                             smtp_host.set("smtp.gmail.com".to_string());
@@ -251,6 +254,7 @@ impl Component for AddAccountView {
                                         let mut microsoft_selected = microsoft_selected.clone();
                                         let mut icloud_selected = icloud_selected.clone();
                                         let mut yahoo_selected = yahoo_selected.clone();
+                                        let mut fastmail_selected = fastmail_selected.clone();
                                         let mut host = host.clone();
                                         let mut port = port.clone();
                                         let mut smtp_host = smtp_host.clone();
@@ -260,6 +264,7 @@ impl Component for AddAccountView {
                                             microsoft_selected.set(true);
                                             icloud_selected.set(false);
                                             yahoo_selected.set(false);
+                                            fastmail_selected.set(false);
                                             host.set("outlook.office365.com".to_string());
                                             port.set("993".to_string());
                                             smtp_host.set("smtp-mail.outlook.com".to_string());
@@ -286,6 +291,7 @@ impl Component for AddAccountView {
                                         let mut microsoft_selected = microsoft_selected.clone();
                                         let mut icloud_selected = icloud_selected.clone();
                                         let mut yahoo_selected = yahoo_selected.clone();
+                                        let mut fastmail_selected = fastmail_selected.clone();
                                         let mut host = host.clone();
                                         let mut port = port.clone();
                                         let mut smtp_host = smtp_host.clone();
@@ -295,6 +301,7 @@ impl Component for AddAccountView {
                                             microsoft_selected.set(false);
                                             icloud_selected.set(true);
                                             yahoo_selected.set(false);
+                                            fastmail_selected.set(false);
                                             host.set("imap.mail.me.com".to_string());
                                             port.set("993".to_string());
                                             smtp_host.set("smtp.mail.me.com".to_string());
@@ -314,6 +321,7 @@ impl Component for AddAccountView {
                                         let mut microsoft_selected = microsoft_selected.clone();
                                         let mut icloud_selected = icloud_selected.clone();
                                         let mut yahoo_selected = yahoo_selected.clone();
+                                        let mut fastmail_selected = fastmail_selected.clone();
                                         let mut host = host.clone();
                                         let mut port = port.clone();
                                         let mut smtp_host = smtp_host.clone();
@@ -323,6 +331,7 @@ impl Component for AddAccountView {
                                             microsoft_selected.set(false);
                                             icloud_selected.set(false);
                                             yahoo_selected.set(true);
+                                            fastmail_selected.set(false);
                                             host.set("imap.mail.yahoo.com".to_string());
                                             port.set("993".to_string());
                                             smtp_host.set("smtp.mail.yahoo.com".to_string());
@@ -341,9 +350,32 @@ impl Component for AddAccountView {
                                 .child(provider_choice(
                                     "Fastmail",
                                     FASTMAIL_LOGO,
-                                    false,
-                                    None,
-                                    None,
+                                    true,
+                                    Some((30, 95, 190)),
+                                    Some({
+                                        let mut show_picker = show_provider_picker.clone();
+                                        let mut gmail_selected = gmail_selected.clone();
+                                        let mut microsoft_selected = microsoft_selected.clone();
+                                        let mut icloud_selected = icloud_selected.clone();
+                                        let mut yahoo_selected = yahoo_selected.clone();
+                                        let mut fastmail_selected = fastmail_selected.clone();
+                                        let mut host = host.clone();
+                                        let mut port = port.clone();
+                                        let mut smtp_host = smtp_host.clone();
+                                        let mut smtp_port = smtp_port.clone();
+                                        EventHandler::new(move |_| {
+                                            gmail_selected.set(false);
+                                            microsoft_selected.set(false);
+                                            icloud_selected.set(false);
+                                            yahoo_selected.set(false);
+                                            fastmail_selected.set(true);
+                                            host.set("imap.fastmail.com".to_string());
+                                            port.set("993".to_string());
+                                            smtp_host.set("smtp.fastmail.com".to_string());
+                                            smtp_port.set("465".to_string());
+                                            show_picker.set(false);
+                                        })
+                                    }),
                                 ))
                                 .child(provider_choice(
                                     "Other (IMAP / SMTP)",
@@ -356,11 +388,13 @@ impl Component for AddAccountView {
                                         let mut microsoft_selected = microsoft_selected.clone();
                                         let mut icloud_selected = icloud_selected.clone();
                                         let mut yahoo_selected = yahoo_selected.clone();
+                                        let mut fastmail_selected = fastmail_selected.clone();
                                         EventHandler::new(move |_| {
                                             gmail_selected.set(false);
                                             microsoft_selected.set(false);
                                             icloud_selected.set(false);
                                             yahoo_selected.set(false);
+                                            fastmail_selected.set(false);
                                             show_picker.set(false);
                                         })
                                     }),
@@ -596,6 +630,44 @@ impl Component for AddAccountView {
                                             .font_size(12.),
                                     ),
                             );
+                    } else if *fastmail_selected.read() {
+                        fields = fields
+                            .child(
+                                label()
+                                    .text("Fastmail requires an app password for third-party mail clients; your regular password will not work. Basic plans do not include IMAP or SMTP access.")
+                                    .color(DARK.muted)
+                                    .font_size(12.),
+                            )
+                            .child(AddAccountFormField {
+                                label: "Fastmail email address",
+                                placeholder: "you@fastmail.com",
+                                value: email.clone(),
+                                secret: false,
+                            })
+                            .child(AddAccountFormField {
+                                label: "Fastmail app password",
+                                placeholder: "App password",
+                                value: password.clone(),
+                                secret: true,
+                            })
+                            .child(
+                                rect()
+                                    .padding((6., 12., 6., 12.))
+                                    .corner_radius(6.)
+                                    .background(crate::grain::hover())
+                                    .cursor(freya::winit::window::CursorIcon::Pointer)
+                                    .on_press(move |_| {
+                                        let _ = open::that(
+                                            "https://www.fastmail.help/hc/en-us/articles/360058752854-App-passwords",
+                                        );
+                                    })
+                                    .child(
+                                        label()
+                                            .text("Create an app password in Fastmail settings")
+                                            .color(DARK.accent)
+                                            .font_size(12.),
+                                    ),
+                            );
                     } else {
                         fields = fields
                         .child(AddAccountFormField {
@@ -757,6 +829,8 @@ impl Component for AddAccountView {
                                         "iCloud app-specific password".to_string()
                                     } else if *yahoo_selected.read() {
                                         "Yahoo app password".to_string()
+                                    } else if *fastmail_selected.read() {
+                                        "Fastmail app password".to_string()
                                     } else {
                                         "Password / OAuth token".to_string()
                                     },
