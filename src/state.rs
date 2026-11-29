@@ -10,7 +10,7 @@ use crate::{
     cache::CacheWriter,
     keyboard::FocusState,
     link_prefs::LinkPrefs,
-    mail::{ARCHIVE, Engine, INBOX, NewMailMessage, TRASH, WorkerCmd, config},
+    mail::{ARCHIVE, Engine, INBOX, NewMailMessage, SPAM, TRASH, WorkerCmd, config},
     model::{BodyState, Mail, NoticeSeverity, Store},
     settings_view::{AppSettings, NotificationSound},
 };
@@ -1001,6 +1001,18 @@ impl AppState {
 
     pub fn archive(&mut self, i: usize) {
         self.move_mail(i, ARCHIVE);
+    }
+
+    pub fn unarchive(&mut self, i: usize) {
+        self.move_mail(i, INBOX);
+    }
+
+    pub fn mark_as_spam(&mut self, i: usize) {
+        self.move_mail(i, SPAM);
+    }
+
+    pub fn mark_as_not_spam(&mut self, i: usize) {
+        self.move_mail(i, INBOX);
     }
 
     pub fn trash(&mut self, i: usize) {

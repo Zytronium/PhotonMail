@@ -8,7 +8,10 @@ use crate::{
     data::MailContentType,
     html_viewer::SecureHtmlViewer,
     icons::{CHEVRON_LEFT, *},
-    mail::{AttachmentInfo, DRAFTS, quoting},
+    mail::{
+        ARCHIVE as ARCHIVE_FOLDER, AttachmentInfo, DRAFTS, SPAM as SPAM_FOLDER,
+        TRASH as TRASH_FOLDER, quoting,
+    },
     model::BodyState,
     settings_view::PreferencesView,
     state::{AppState, ComposePre, View},
@@ -152,6 +155,9 @@ impl Component for MailView {
                     (m, account)
                 };
                 let mut s_archive = state;
+                let mut s_unarchive = state;
+                let mut s_spam = state;
+                let mut s_not_spam = state;
                 let mut s_trash = state;
                 let mut s_unread = state;
                 let details_expanded = details_open();
@@ -537,13 +543,36 @@ impl Component for MailView {
                     });
                 }
 
-                actions = actions
-                    .child(rect().width(Size::flex(1.)))
-                    .child(IconButton {
+                actions = actions.child(rect().width(Size::flex(1.)));
+                actions = actions.child(if m.folder == ARCHIVE_FOLDER {
+                    IconButton {
+                        bytes: INBOX,
+                        color: DARK.muted,
+                        on_press: (move |_| s_unarchive.unarchive(i)).into(),
+                    }
+                } else {
+                    IconButton {
                         bytes: ARCHIVE,
                         color: DARK.muted,
                         on_press: (move |_| s_archive.archive(i)).into(),
-                    })
+                    }
+                });
+                if m.folder != TRASH_FOLDER {
+                    let is_spam = m.folder == SPAM_FOLDER;
+                    actions = actions.child(IconButton {
+                        bytes: SPAM,
+                        color: DARK.muted,
+                        on_press: (move |_| {
+                            if is_spam {
+                                s_not_spam.mark_as_not_spam(i);
+                            } else {
+                                s_spam.mark_as_spam(i);
+                            }
+                        })
+                        .into(),
+                    });
+                }
+                actions = actions
                     .child(IconButton {
                         bytes: TRASH,
                         color: DARK.muted,

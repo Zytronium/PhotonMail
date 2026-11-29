@@ -9,7 +9,10 @@ use freya_components::{
 use crate::{
     data::FOLDERS,
     icons::*,
-    mail::{DRAFTS, INBOX, SENT},
+    mail::{
+        ARCHIVE as ARCHIVE_FOLDER, DRAFTS, INBOX as INBOX_FOLDER, SENT, SPAM as SPAM_FOLDER,
+        TRASH as TRASH_FOLDER,
+    },
     state::{AppState, mail_matches_search_query},
     theme::DARK,
     widgets::{Chip, ProfileAvatar, divider, dot, icon},
@@ -341,7 +344,7 @@ impl Component for MessageList {
 
         let title = if starred_only {
             "Starred".to_string()
-        } else if acc.is_none() && fol == INBOX {
+        } else if acc.is_none() && fol == INBOX_FOLDER {
             "All inboxes".to_string()
         } else {
             FOLDERS.get(fol).copied().unwrap_or("Inbox").to_string()
@@ -507,6 +510,9 @@ impl Component for MessageRow {
 
         let mut s_select = state;
         let mut s_archive = state;
+        let mut s_unarchive = state;
+        let mut s_spam = state;
+        let mut s_not_spam = state;
         let mut s_trash = state;
         let mut s_read = state;
         let mut s_star = state;
@@ -520,6 +526,31 @@ impl Component for MessageRow {
                 .color(if unread { DARK.text } else { DARK.muted })
                 .font_size(12.),
         );
+        let filing_action = if m.folder == ARCHIVE_FOLDER {
+            rect()
+                .width(Size::px(28.))
+                .height(Size::px(28.))
+                .corner_radius(6.)
+                .center()
+                .cursor(freya::winit::window::CursorIcon::Pointer)
+                .on_press(move |e: Event<PressEventData>| {
+                    e.stop_propagation();
+                    s_unarchive.unarchive(i);
+                })
+                .child(icon(INBOX, 16., DARK.muted))
+        } else {
+            rect()
+                .width(Size::px(28.))
+                .height(Size::px(28.))
+                .corner_radius(6.)
+                .center()
+                .cursor(freya::winit::window::CursorIcon::Pointer)
+                .on_press(move |e: Event<PressEventData>| {
+                    e.stop_propagation();
+                    s_archive.archive(i);
+                })
+                .child(icon(ARCHIVE, 16., DARK.muted))
+        };
         let trailing = if hovering() {
             rect()
                 .horizontal()
@@ -542,7 +573,9 @@ impl Component for MessageRow {
                             if m.starred { DARK.accent } else { DARK.muted },
                         )),
                 )
-                .child(
+                .child(filing_action)
+                .child(if m.folder != TRASH_FOLDER {
+                    let is_spam = m.folder == SPAM_FOLDER;
                     rect()
                         .width(Size::px(28.))
                         .height(Size::px(28.))
@@ -551,10 +584,16 @@ impl Component for MessageRow {
                         .cursor(freya::winit::window::CursorIcon::Pointer)
                         .on_press(move |e: Event<PressEventData>| {
                             e.stop_propagation();
-                            s_archive.archive(i);
+                            if is_spam {
+                                s_not_spam.mark_as_not_spam(i);
+                            } else {
+                                s_spam.mark_as_spam(i);
+                            }
                         })
-                        .child(icon(ARCHIVE, 16., DARK.muted)),
-                )
+                        .child(icon(SPAM, 16., DARK.muted))
+                } else {
+                    rect().width(Size::px(28.))
+                })
                 .child(
                     rect()
                         .width(Size::px(28.))
