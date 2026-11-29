@@ -50,6 +50,16 @@ static RE_STYLE_ATTRIBUTE: LazyLock<Regex> =
 static RE_RGBA_FUNCTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\brgba\(\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)%?\s*,\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)%?\s*,\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)%?\s*,\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)%?\s*\)").unwrap()
 });
+static RE_TABLE_DISPLAY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(^|[;\s])(display\s*:\s*)(table-cell|table)(\s*!important)?(\s*(?:;|$))")
+        .unwrap()
+});
+static RE_FIXED_MAX_WIDTH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(^|[;\s])max-width\s*:\s*\d+(?:\.\d+)?px").unwrap());
+static RE_MARGIN_AUTO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(^|[;\s])margin(?:-left|-right)?\s*:[^;]*\bauto\b").unwrap());
+static RE_HAS_OVERFLOW: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(^|[;\s])overflow(?:-x)?\s*:").unwrap());
 static RE_IMG_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<img\b[^>]*>").unwrap());
 static RE_IMG_SOURCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)\bsrc="([^"]*)""#).unwrap());
@@ -254,6 +264,11 @@ fn sanitize_html_with_policy_and_theme(
     } else {
         "<style>a{cursor:pointer!important}</style>".to_string()
     };
+    // Blitz applies the browser default `border-spacing: 2px` to every table, and
+    // does not map `cellspacing="0"` onto it. Email layouts nest tables many levels
+    // deep, so the spacing accumulates into a visible shift and overflow. Start from
+    // zero spacing; this goes first so the email's own CSS can still override it.
+    result.insert_str(0, "<style>table{border-spacing:0}</style>");
     result.push_str(&style);
     result.push_str(
         "<style>html,body{min-width:0!important}img,video{max-width:100%!important}img{height:auto!important}</style>",
@@ -269,6 +284,62 @@ fn sanitize_html_with_policy_and_theme(
 /// stay blocked so tracking URLs are not propagated to the recipient.
 pub(crate) fn sanitize_forwarded_html(html: &str) -> String {
     sanitize_fragment(html, false, false).0
+}
+
+/// Elements that are genuine table structure; their `display` must be left alone.
+fn is_table_structure_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "caption" | "col" | "colgroup"
+    )
+}
+
+/// Email builders such as Klaviyo lay out columns with
+/// `<div style="display:table">` wrapping `<div style="display:table-cell">`
+/// children and no `table-row` in between. Browsers build the missing anonymous
+/// row, but Blitz's table layout expects real rows/cells and drops the content,
+/// leaving only the empty background. Flexbox gives the same equal-column,
+/// percentage-width result and is reliable in Blitz, so non-table elements that
+/// ask for table display are rewritten to flex (row) / block (cell).
+fn rewrite_table_display(style: &str) -> String {
+    RE_TABLE_DISPLAY
+        .replace_all(style, |captures: &regex::Captures<'_>| {
+            let replacement = if captures[3].eq_ignore_ascii_case("table") {
+                "flex"
+            } else {
+                "block"
+            };
+            format!(
+                "{}{}{}{}{}",
+                &captures[1],
+                &captures[2],
+                replacement,
+                captures.get(4).map_or("", |m| m.as_str()),
+                &captures[5]
+            )
+        })
+        .into_owned()
+}
+
+/// Email builders (MJML, Klaviyo, ...) wrap the layout in a centered fixed-width
+/// container: `<div style="max-width:600px;margin:0 auto">`. Blitz's table layout can
+/// let nested content run a few pixels past that width, which pokes full-width bars
+/// out of the container. Clip such wrappers so nothing renders outside the column the
+/// sender designed. Only applied when the sender set no overflow of their own.
+fn clip_centered_fixed_width_container(style: &str) -> String {
+    if RE_FIXED_MAX_WIDTH.is_match(style)
+        && RE_MARGIN_AUTO.is_match(style)
+        && !RE_HAS_OVERFLOW.is_match(style)
+    {
+        let separator = if style.trim_end().is_empty() || style.trim_end().ends_with(';') {
+            ""
+        } else {
+            ";"
+        };
+        format!("{}{separator}overflow:hidden", style.trim_end())
+    } else {
+        style.to_owned()
+    }
 }
 
 fn sanitize_fragment(
@@ -343,6 +414,16 @@ fn sanitize_fragment(
                     .lock()
                     .expect("CSS value map lock");
                 let style = protect_rgba_functions(value, &mut protected_css_values);
+                let style = if is_table_structure_tag(tag) {
+                    style
+                } else {
+                    rewrite_table_display(&style)
+                };
+                let style = if tag == "div" {
+                    clip_centered_fixed_width_container(&style)
+                } else {
+                    style
+                };
                 return Some(Cow::Owned(sanitize_css_declarations(&style)));
             }
             let is_resource = matches!(attribute, "src" | "srcset" | "background" | "poster");
@@ -350,7 +431,7 @@ fn sanitize_fragment(
             let is_tracking_pixel = tag == "img"
                 && attribute == "src"
                 && normalized_web_resource_reference(value)
-                    .is_some_and(|source| tracking_pixel_sources.contains(&source));
+                .is_some_and(|source| tracking_pixel_sources.contains(&source));
             if is_tracking_pixel && !allow_tracking_pixels {
                 tracking_pixels_blocked_for_filter.fetch_add(1, Ordering::Relaxed);
             }
@@ -358,10 +439,10 @@ fn sanitize_fragment(
                 && is_web_resource_reference(value)
                 && !is_private_network_reference(value)
                 && (if is_tracking_pixel {
-                    allow_tracking_pixels
-                } else {
-                    allow_remote
-                });
+                allow_tracking_pixels
+            } else {
+                allow_remote
+            });
             if is_resource && !allowed_embedded_resource && !allowed_remote_resource {
                 blocked_for_filter.fetch_add(1, Ordering::Relaxed);
                 return None;
@@ -493,6 +574,7 @@ fn allowed_style_properties() -> HashSet<&'static str> {
         "border-bottom-color",
         "border-bottom-style",
         "border-bottom-width",
+        "border-collapse",
         "border-color",
         "border-left",
         "border-left-color",
@@ -503,6 +585,7 @@ fn allowed_style_properties() -> HashSet<&'static str> {
         "border-right-color",
         "border-right-style",
         "border-right-width",
+        "border-spacing",
         "border-style",
         "border-top",
         "border-top-color",
@@ -686,8 +769,8 @@ fn is_safe_css_selector(selector: &str) -> bool {
     !selector.is_empty()
         && selector.len() <= 4096
         && !selector
-            .chars()
-            .any(|character| character.is_control() || matches!(character, '<' | '>' | '\\' | '@'))
+        .chars()
+        .any(|character| character.is_control() || matches!(character, '<' | '>' | '\\' | '@'))
 }
 
 fn is_safe_media_rule(rule: &str) -> bool {
@@ -696,13 +779,13 @@ fn is_safe_media_rule(rule: &str) -> bool {
     };
     !condition.trim().is_empty()
         && condition.chars().all(|character| {
-            character.is_ascii_alphanumeric()
-                || character.is_ascii_whitespace()
-                || matches!(
+        character.is_ascii_alphanumeric()
+            || character.is_ascii_whitespace()
+            || matches!(
                     character,
                     '-' | '_' | ':' | '(' | ')' | '.' | ',' | '%' | '/'
                 )
-        })
+    })
 }
 
 fn sanitize_css_declarations(declarations: &str) -> String {
@@ -850,13 +933,13 @@ fn is_private_network_reference(value: &str) -> bool {
                     || address.is_unspecified()
                     || address.is_multicast()
                     || address.to_ipv4_mapped().is_some_and(|mapped| {
-                        mapped.is_private()
-                            || mapped.is_loopback()
-                            || mapped.is_link_local()
-                            || mapped.is_unspecified()
-                            || mapped.is_broadcast()
-                            || mapped.is_multicast()
-                    })
+                    mapped.is_private()
+                        || mapped.is_loopback()
+                        || mapped.is_link_local()
+                        || mapped.is_unspecified()
+                        || mapped.is_broadcast()
+                        || mapped.is_multicast()
+                })
             }
         })
 }
@@ -1054,7 +1137,7 @@ impl Component for SecureHtmlViewer {
             } else {
                 pointer_x - tooltip_width - 30.
             }
-            .clamp(8., max_tooltip_x);
+                .clamp(8., max_tooltip_x);
             let tooltip_height = 48.;
             let max_tooltip_y = (root_size.height - tooltip_height - 8.).max(8.);
             let tooltip_y = if pointer_y + 10. + tooltip_height <= root_size.height - 8. {
@@ -1062,7 +1145,7 @@ impl Component for SecureHtmlViewer {
             } else {
                 pointer_y - tooltip_height - 8.
             }
-            .clamp(8., max_tooltip_y);
+                .clamp(8., max_tooltip_y);
             let mut privacy_info = rect()
                 .width(Size::px(24.))
                 .height(Size::px(24.))
@@ -1362,12 +1445,12 @@ mod tests {
     #[test]
     fn html5_sanitization_removes_obfuscated_active_markup_without_rewriting_text() {
         let html = concat!(
-            "<p>javascript: is mentioned as plain text.</p>",
-            "<SCRIPT>script text should be removed</SCRIPT >",
-            "<script>unclosed script text should also be removed",
-            "<img/onerror=alert(1) src='x'>",
-            "<img src=x onerror=alert(2)>",
-            "<a href='javascript:alert(3)'>unsafe link</a>",
+        "<p>javascript: is mentioned as plain text.</p>",
+        "<SCRIPT>script text should be removed</SCRIPT >",
+        "<script>unclosed script text should also be removed",
+        "<img/onerror=alert(1) src='x'>",
+        "<img src=x onerror=alert(2)>",
+        "<a href='javascript:alert(3)'>unsafe link</a>",
         );
 
         let sanitized = sanitize_html(html).sanitized.to_ascii_lowercase();
@@ -1381,9 +1464,9 @@ mod tests {
     #[test]
     fn remote_images_are_blocked_by_default_but_tracking_pixels_require_separate_opt_in() {
         let html = concat!(
-            "<img src='https://tracker.example/pixel' width='1' alt='open tracker' data-id='abc' height='1'>",
-            "<img src='https://example.test/collections/banner.png' width='500' height='120'>",
-            "<img src='https://spacer.example/spacer.gif' width='1' height='20'>",
+        "<img src='https://tracker.example/pixel' width='1' alt='open tracker' data-id='abc' height='1'>",
+        "<img src='https://example.test/collections/banner.png' width='500' height='120'>",
+        "<img src='https://spacer.example/spacer.gif' width='1' height='20'>",
         );
 
         let blocked = sanitize_html(html);
@@ -1457,7 +1540,7 @@ mod tests {
         let sanitized = sanitize_html(
             "<table width='600'><tr><td><table width='280'><tr><td>content</td></tr></table></td></tr></table>",
         )
-        .sanitized;
+            .sanitized;
 
         assert!(!sanitized.contains("img,table,video{max-width:100%!important}"));
         assert!(sanitized.contains("img,video{max-width:100%!important}"));
@@ -1466,12 +1549,12 @@ mod tests {
     #[test]
     fn safe_email_stylesheets_are_kept_without_enabling_css_resources() {
         let html = concat!(
-            "<style>",
-            "body { width: 720px; max-width: 720px; margin: 0 auto; }",
-            ".message { width: 720px; color: #333; background-image: url(https://tracker.example/bg); }",
-            "@import url(https://tracker.example/import.css);",
-            "@media screen and (max-width: 600px) { .message { max-width: 100%; } }",
-            "</style><div class='message'>Message</div>"
+        "<style>",
+        "body { width: 720px; max-width: 720px; margin: 0 auto; }",
+        ".message { width: 720px; color: #333; background-image: url(https://tracker.example/bg); }",
+        "@import url(https://tracker.example/import.css);",
+        "@media screen and (max-width: 600px) { .message { max-width: 100%; } }",
+        "</style><div class='message'>Message</div>"
         );
 
         let sanitized = sanitize_html(html).sanitized;
@@ -1519,7 +1602,7 @@ mod tests {
             "<style>html{color-scheme:dark}.copy{color:#fff}</style><p class=\"copy\">Text</p>",
             ThemeMode::Light,
         )
-        .sanitized;
+            .sanitized;
 
         assert!(
             sanitized.contains("html,body{color:#20222b!important}"),
@@ -1531,10 +1614,10 @@ mod tests {
     #[test]
     fn white_background_emails_keep_their_authored_background_and_text_colors() {
         let sanitized = sanitize_html(concat!(
-            "<style>body{background-color:#fff}.copy{color:#222}</style>",
-            "<body><p class=\"copy\">Message text</p></body>",
+        "<style>body{background-color:#fff}.copy{color:#222}</style>",
+        "<body><p class=\"copy\">Message text</p></body>",
         ))
-        .sanitized;
+            .sanitized;
 
         assert!(sanitized.contains("background-color:#fff"), "{sanitized}");
         assert!(sanitized.contains("color:#222"), "{sanitized}");
@@ -1545,16 +1628,16 @@ mod tests {
     #[test]
     fn common_inline_email_background_styles_survive_sanitization() {
         let sanitized = sanitize_html(concat!(
-            "<body style=\"margin:0;padding:0;font-family:'Helvetica Neue',Arial,sans-serif; ",
-            "background:linear-gradient(to bottom,#020617,#000000);color:#ededed\">",
-            "<table style=\"background:linear-gradient(to bottom, rgba(30, 58, 138, 0.8), ",
-            "rgba(15, 23, 42, 0.9)); border-radius:12px;overflow:hidden; ",
-            "box-shadow:0 10px 40px rgba(0, 0, 0, 0.5)\">",
-            "<a style=\"display:inline-block;padding:16px 48px;background:#2563eb;color:#fff; ",
-            "text-decoration:none;border-radius:8px;box-shadow:0 4px 14px rgba(37,99,235,.4); ",
-            "transition:background .2s\">Confirm</a></table></body>",
+        "<body style=\"margin:0;padding:0;font-family:'Helvetica Neue',Arial,sans-serif; ",
+        "background:linear-gradient(to bottom,#020617,#000000);color:#ededed\">",
+        "<table style=\"background:linear-gradient(to bottom, rgba(30, 58, 138, 0.8), ",
+        "rgba(15, 23, 42, 0.9)); border-radius:12px;overflow:hidden; ",
+        "box-shadow:0 10px 40px rgba(0, 0, 0, 0.5)\">",
+        "<a style=\"display:inline-block;padding:16px 48px;background:#2563eb;color:#fff; ",
+        "text-decoration:none;border-radius:8px;box-shadow:0 4px 14px rgba(37,99,235,.4); ",
+        "transition:background .2s\">Confirm</a></table></body>",
         ))
-        .sanitized;
+            .sanitized;
 
         assert!(sanitized.contains("body{margin:0;padding:0"), "{sanitized}");
         assert!(
@@ -1575,12 +1658,12 @@ mod tests {
     #[test]
     fn remote_css_and_non_web_link_schemes_are_removed() {
         let html = concat!(
-            "<style>@import url('https://tracker.example/style.css');</style>",
-            "<p style=\"background:URL(https://tracker.example/bg.png);color:#333\">text</p>",
-            "<a href='file:///etc/passwd'>file</a>",
-            "<a href='/relative/path'>relative</a>",
-            "<a href='cid:embedded@example.test'>cid</a>",
-            "<a href='mailto:someone@example.test'>mail</a>",
+        "<style>@import url('https://tracker.example/style.css');</style>",
+        "<p style=\"background:URL(https://tracker.example/bg.png);color:#333\">text</p>",
+        "<a href='file:///etc/passwd'>file</a>",
+        "<a href='/relative/path'>relative</a>",
+        "<a href='cid:embedded@example.test'>cid</a>",
+        "<a href='mailto:someone@example.test'>mail</a>",
         );
 
         let sanitized = sanitize_html(html).sanitized;
@@ -1596,13 +1679,13 @@ mod tests {
     #[test]
     fn explicitly_allowed_remote_content_still_cannot_reach_local_network_hosts() {
         let html = concat!(
-            "<img src='http://127.0.0.1/private'>",
-            "<img src='http://192.168.1.1/admin'>",
-            "<img src='http://[::1]/private'>",
-            "<img src='http://printer.local./status'>",
-            "<img src='HTTPS://127.0.0.1./private'>",
-            "<img srcset='https://cdn.example.com/image.png 1x, http://127.0.0.1/pixel 2x'>",
-            "<img src='https://cdn.example.com/image.png'>",
+        "<img src='http://127.0.0.1/private'>",
+        "<img src='http://192.168.1.1/admin'>",
+        "<img src='http://[::1]/private'>",
+        "<img src='http://printer.local./status'>",
+        "<img src='HTTPS://127.0.0.1./private'>",
+        "<img srcset='https://cdn.example.com/image.png 1x, http://127.0.0.1/pixel 2x'>",
+        "<img src='https://cdn.example.com/image.png'>",
         );
 
         let allowed = sanitize_html_with_policy(html, true, false);
@@ -1649,7 +1732,7 @@ mod tests {
         let sanitized = sanitize_html(
             "<style>.preheader{display:none;max-height:0;max-width:0;overflow:hidden;opacity:0;visibility:hidden}</style><span class='preheader'>Hidden preview text</span><table><tr><td>Visible email</td></tr></table>",
         )
-        .sanitized;
+            .sanitized;
 
         assert!(sanitized.contains("display:none"));
         assert!(sanitized.contains("overflow:hidden"));
@@ -1661,10 +1744,54 @@ mod tests {
         let inline_styled = sanitize_html(
             "<span style='display:none;max-height:0;max-width:0;overflow:hidden;opacity:0;visibility:hidden'>Inline preview text</span>",
         )
-        .sanitized;
+            .sanitized;
         assert!(inline_styled.contains("overflow:hidden"));
         assert!(inline_styled.contains("opacity:0"));
         assert!(inline_styled.contains("visibility:hidden"));
+    }
+
+    #[test]
+    fn div_table_layouts_are_rewritten_to_flex_but_real_tables_are_untouched() {
+        let sanitized = sanitize_html(
+            "<div style='display:table;table-layout:fixed;width:100%'>\
+             <div style='display:table-cell;vertical-align:top;width:50%'>Left</div>\
+             <div style='display:table-cell;width:50%'>Right</div></div>\
+             <table><tr><td style='display:table-cell;width:100%'>Cell</td></tr></table>\
+             <div style='display:table-row'>Row</div>",
+        )
+            .sanitized;
+
+        assert!(sanitized.contains("display:flex"));
+        assert!(sanitized.contains("display:block"));
+        assert!(sanitized.contains("display:table-row"));
+        // The real <td> keeps table-cell.
+        assert!(sanitized.contains("<td style=\"display:table-cell"));
+        assert!(sanitized.contains("Left") && sanitized.contains("Right"));
+    }
+
+    #[test]
+    fn centered_fixed_width_wrappers_are_clipped_unless_sender_set_overflow() {
+        let sanitized = sanitize_html(
+            "<div style='margin:0px auto;max-width:600px'>a</div>\
+             <div style='margin:0 auto;max-width:600px;overflow:visible'>b</div>\
+             <div style='max-width:100%'>c</div>",
+        )
+            .sanitized;
+
+        assert!(sanitized.contains("max-width:600px;overflow:hidden"));
+        assert!(sanitized.contains("overflow:visible"));
+        assert_eq!(sanitized.matches("overflow:hidden").count(), 1);
+    }
+
+    #[test]
+    fn table_spacing_styles_survive_and_default_spacing_is_zeroed() {
+        let sanitized = sanitize_html(
+            "<style>table,td{border-collapse:collapse;border-spacing:0}</style><table style='border-collapse:collapse'><tr><td>x</td></tr></table>",
+        )
+            .sanitized;
+
+        assert!(sanitized.starts_with("<style>table{border-spacing:0}</style>"));
+        assert!(sanitized.contains("border-collapse:collapse"));
     }
 
     #[test]

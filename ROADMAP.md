@@ -5,7 +5,9 @@ Below is a **non-exhaustive** list of planned features for Photon Mail.
 - Encryption key support
 - Phishing link detection
 - Smarter email dark mode rendering
-- Force dark mode email rendering setting 
+- Force dark mode email rendering setting
+- Custom labels based on filters and conditions
+- Auto-updater
 - "AMERICA MODE!!" setting
   - Rebrands app into Freagle Mail
   - Restyles app in red, white, and blue colors
@@ -24,5 +26,3 @@ Below is a **non-exhaustive** list of planned features for Photon Mail.
   - Support email in About changes from photonsupport@zytronium.dev to freaglesupport@whatthefuckisakilometer.com
   - Optional American email HTML template: users' rich text editor embeds content inside an overly patriotic red white and blue HTML email template (and sends that way too)
   - ABSOLUTELY NO FEATURES RELATING TO MODERN AMERICAN POLITICS
-- Custom labels based on filters and conditions
-- Auto-updater
