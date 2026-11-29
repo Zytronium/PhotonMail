@@ -2,7 +2,6 @@
 
 Below is a **non-exhaustive** list of planned features for Photon Mail.
 
-- Mailing list banner (with unsubscribe button) on messages from a mailing list
 - Encryption key support
 - Phishing link detection
 - Smarter email dark mode rendering
