@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     time::Duration,
@@ -126,6 +126,7 @@ pub struct AppSettings {
     pub auto_sync_seconds: u32,
     pub notifications_enabled: bool,
     disabled_notification_accounts: HashSet<String>,
+    email_signatures: HashMap<String, String>,
     pub sidebar_account_order: Vec<String>,
     pub notification_sound: NotificationSound,
     pub mark_read_after_millis: u32,
@@ -148,6 +149,7 @@ impl Default for AppSettings {
             auto_sync_seconds: 300,
             notifications_enabled: true,
             disabled_notification_accounts: HashSet::new(),
+            email_signatures: HashMap::new(),
             sidebar_account_order: Vec::new(),
             notification_sound: NotificationSound::default(),
             mark_read_after_millis: 0,
@@ -223,7 +225,24 @@ impl AppSettings {
 
     pub fn remove_account(&mut self, account_id: &str) {
         self.disabled_notification_accounts.remove(account_id);
+        self.email_signatures.remove(account_id);
         self.sidebar_account_order.retain(|id| id != account_id);
+    }
+
+    pub fn email_signature(&self, account_id: &str) -> &str {
+        self.email_signatures
+            .get(account_id)
+            .map(String::as_str)
+            .unwrap_or_default()
+    }
+
+    pub fn set_email_signature(&mut self, account_id: &str, signature: String) {
+        if signature.trim().is_empty() {
+            self.email_signatures.remove(account_id);
+        } else {
+            self.email_signatures
+                .insert(account_id.to_string(), signature);
+        }
     }
 
     pub fn save_to_disk(&self) {
@@ -400,6 +419,8 @@ impl Component for PreferencesView {
         let settings = state.settings.read().clone();
         let accounts = state.store.read().accounts.clone();
         let show_notification_sound_menu = use_state(|| false);
+        let show_account_notifications = use_state(|| true);
+        let show_email_signatures = use_state(|| true);
 
         let mut rows = vec![
             section_title("Appearance"),
@@ -518,34 +539,80 @@ impl Component for PreferencesView {
                     }
                 }),
             ),
-            setting_label(
-                "Per-account notifications",
-                "Disable alerts for selected accounts.",
-            ),
         ];
 
-        for account in accounts {
-            let account_id = account.id.clone();
-            let enabled = settings.account_notifications_enabled(&account_id);
-            let title = account.name.clone();
-            let account_id_for_update = account_id.clone();
-            rows.push(toggle_row(
-                &title,
-                &account.addr,
-                enabled,
-                EventHandler::new({
-                    let mut state = state;
-                    move |_| {
-                        state.update_settings(|settings| {
-                            settings.set_account_notifications_enabled(
-                                &account_id_for_update,
-                                !enabled,
-                            );
-                        });
-                    }
+        let account_notifications_expanded = *show_account_notifications.read();
+        let mut toggle_account_notifications = show_account_notifications;
+        let mut account_notification_rows = rect()
+            .width(Size::fill())
+            .vertical()
+            .spacing(14.)
+            .child(collapsible_setting_label(
+                "Per-account notifications",
+                "Disable alerts for selected accounts.",
+                account_notifications_expanded,
+                EventHandler::new(move |_| {
+                    toggle_account_notifications.set(!toggle_account_notifications());
                 }),
             ));
+        if account_notifications_expanded {
+            for account in &accounts {
+                let account_id = account.id.clone();
+                let enabled = settings.account_notifications_enabled(&account_id);
+                let title = account.name.clone();
+                let account_id_for_update = account_id.clone();
+                account_notification_rows = account_notification_rows.child(toggle_row(
+                    &title,
+                    &account.addr,
+                    enabled,
+                    EventHandler::new({
+                        let mut state = state;
+                        move |_| {
+                            state.update_settings(|settings| {
+                                settings.set_account_notifications_enabled(
+                                    &account_id_for_update,
+                                    !enabled,
+                                );
+                            });
+                        }
+                    }),
+                ));
+            }
         }
+        rows.push(account_notification_rows);
+
+        let email_signatures_expanded = *show_email_signatures.read();
+        let mut toggle_email_signatures = show_email_signatures;
+        let mut email_signature_rows =
+            rect()
+                .width(Size::fill())
+                .vertical()
+                .spacing(14.)
+                .child(collapsible_section_title(
+                    "Email signatures",
+                    email_signatures_expanded,
+                    EventHandler::new(move |_| {
+                        toggle_email_signatures.set(!toggle_email_signatures());
+                    }),
+                ));
+        if email_signatures_expanded {
+            email_signature_rows = email_signature_rows.child(setting_label(
+                "Per-account signatures",
+                "Included in new messages; replies and existing drafts are unchanged.",
+            ));
+            for account in &accounts {
+                email_signature_rows = email_signature_rows.child(
+                    rect().key(account.id.clone()).child(SignatureSetting {
+                        state,
+                        account_id: account.id.clone(),
+                        account_name: account.name.clone(),
+                        address: account.addr.clone(),
+                        value: settings.email_signature(&account.id).to_string(),
+                    }),
+                );
+            }
+        }
+        rows.push(email_signature_rows);
 
         rows.extend([
             notification_sound_row(
@@ -617,6 +684,71 @@ impl Component for PreferencesView {
                         ),
                     ),
             )
+    }
+}
+
+#[derive(PartialEq)]
+struct SignatureSetting {
+    state: AppState,
+    account_id: String,
+    account_name: String,
+    address: String,
+    value: String,
+}
+
+impl Component for SignatureSetting {
+    fn render(&self) -> impl IntoElement {
+        let expanded = use_state(|| false);
+        let is_expanded = *expanded.read();
+        let mut toggle_expanded = expanded;
+        let header = rect()
+            .width(Size::fill())
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(8.)
+            .padding((4., 4., 4., 4.))
+            .corner_radius(6.)
+            .cursor(freya::winit::window::CursorIcon::Pointer)
+            .on_press(EventHandler::new(move |_| {
+                toggle_expanded.set(!toggle_expanded());
+            }))
+            .child(
+                label()
+                    .text(if is_expanded { "▾" } else { "▸" })
+                    .color(DARK.muted)
+                    .font_size(13.),
+            )
+            .child(
+                rect()
+                    .width(Size::fill())
+                    .vertical()
+                    .spacing(3.)
+                    .child(
+                        label()
+                            .text(self.account_name.clone())
+                            .color(DARK.text)
+                            .font_size(14.),
+                    )
+                    .child(
+                        label()
+                            .text(self.address.clone())
+                            .color(DARK.muted)
+                            .font_size(12.),
+                    ),
+            );
+        let mut setting = rect()
+            .width(Size::fill())
+            .vertical()
+            .spacing(4.)
+            .child(header);
+        if is_expanded {
+            setting = setting.child(crate::compose::EmailSignatureEditor {
+                state: self.state,
+                account_id: self.account_id.clone(),
+                value: self.value.clone(),
+            });
+        }
+        setting
     }
 }
 
@@ -858,6 +990,62 @@ fn section_title(title: &'static str) -> Rect {
             .font_weight(FontWeight::BOLD)
             .color(DARK.text),
     )
+}
+
+fn collapsible_section_title(
+    title: &'static str,
+    expanded: bool,
+    on_press: EventHandler<Event<PressEventData>>,
+) -> Rect {
+    rect()
+        .width(Size::fill())
+        .padding((8., 0., 0., 0.))
+        .horizontal()
+        .cross_align(Alignment::Center)
+        .spacing(8.)
+        .cursor(freya::winit::window::CursorIcon::Pointer)
+        .on_press(on_press)
+        .child(
+            label()
+                .text(if expanded { "▾" } else { "▸" })
+                .font_size(13.)
+                .color(DARK.muted),
+        )
+        .child(
+            label()
+                .text(title)
+                .font_size(17.)
+                .font_weight(FontWeight::BOLD)
+                .color(DARK.text),
+        )
+}
+
+fn collapsible_setting_label(
+    title: &'static str,
+    description: &'static str,
+    expanded: bool,
+    on_press: EventHandler<Event<PressEventData>>,
+) -> Rect {
+    rect()
+        .width(Size::fill())
+        .horizontal()
+        .cross_align(Alignment::Center)
+        .spacing(8.)
+        .cursor(freya::winit::window::CursorIcon::Pointer)
+        .on_press(on_press)
+        .child(
+            label()
+                .text(if expanded { "▾" } else { "▸" })
+                .font_size(13.)
+                .color(DARK.muted),
+        )
+        .child(
+            rect()
+                .vertical()
+                .spacing(3.)
+                .child(label().text(title).color(DARK.text).font_size(14.))
+                .child(label().text(description).color(DARK.muted).font_size(12.)),
+        )
 }
 
 fn setting_label(title: &'static str, description: &'static str) -> Rect {
@@ -1317,6 +1505,23 @@ mod tests {
             AppSettings::parse(br#"{"auto_sync_minutes":1,"mark_read_after_seconds":5}"#);
         assert_eq!(settings.auto_sync_seconds, 60);
         assert_eq!(settings.mark_read_after_millis, 3000);
+    }
+
+    #[test]
+    fn email_signatures_are_account_scoped_persistent_and_removed_with_account() {
+        let mut settings = AppSettings::default();
+        settings.set_email_signature("personal", "Best,\nAlex".to_string());
+        settings.set_email_signature("work", "Regards,\nAlex".to_string());
+
+        let mut loaded = AppSettings::parse(&serde_json::to_vec(&settings).unwrap());
+        assert_eq!(loaded.email_signature("personal"), "Best,\nAlex");
+        assert_eq!(loaded.email_signature("work"), "Regards,\nAlex");
+        assert_eq!(AppSettings::parse(br#"{}"#).email_signature("personal"), "");
+
+        loaded.set_email_signature("work", " \n ".to_string());
+        assert_eq!(loaded.email_signature("work"), "");
+        loaded.remove_account("personal");
+        assert_eq!(loaded.email_signature("personal"), "");
     }
 
     #[test]

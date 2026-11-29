@@ -606,8 +606,34 @@ impl Component for ComposePane {
         });
         let show_account_menu = use_state(|| false);
 
+        let is_new_message = draft_info.is_none() && compose_pre.is_none();
+        let initial_signature = if is_new_message {
+            let account_id = state
+                .store
+                .read()
+                .accounts
+                .get(*selected_account.read())
+                .map(|account| account.id.clone());
+            let signature = account_id.map_or_else(String::new, |account_id| {
+                state
+                    .settings
+                    .read()
+                    .email_signature(&account_id)
+                    .to_string()
+            });
+            signature
+        } else {
+            String::new()
+        };
+        let initial_body = if is_new_message {
+            append_email_signature(draft_body.clone(), &initial_signature)
+        } else {
+            draft_body.clone()
+        };
+        let active_signature = use_state(|| initial_signature.clone());
+
         // One editor for the whole message. Images are placeholder characters in its text.
-        let mut editable = use_editable(|| draft_body.text.clone(), EditableConfig::new);
+        let mut editable = use_editable(|| initial_body.text.clone(), EditableConfig::new);
         let a11y_id = use_a11y();
         let editor_focus = use_focus(a11y_id);
         let editor_is_focused = editor_focus.read().is_focused();
@@ -615,8 +641,8 @@ impl Component for ComposePane {
             use_cursor_blink(editor_is_focused, DARK.accent.into());
         // One entry per character of the text.
         let formats: State<Vec<FormatFlags>> = use_state(|| {
-            let mut f = draft_body.formats.clone();
-            f.resize(draft_body.text.chars().count(), FormatFlags::default());
+            let mut f = initial_body.formats.clone();
+            f.resize(initial_body.text.chars().count(), FormatFlags::default());
             f
         });
 
@@ -629,12 +655,12 @@ impl Component for ComposePane {
         let cursor_format = use_state(|| FormatFlags::default());
 
         // Links: URLs referenced by FormatFlags::link.
-        let links = use_state(|| draft_body.links.clone());
+        let links = use_state(|| initial_body.links.clone());
         let show_link_bar = use_state(|| false);
         let link_url = use_state(|| String::new());
 
         // Images: placeholder character -> file path (or cid: reference for drafts from server).
-        let images = use_state(|| draft_body.images.clone());
+        let images = use_state(|| initial_body.images.clone());
         let next_img = use_state(|| {
             // Start after the highest placeholder char used in draft images
             let max_char = draft_body
@@ -872,6 +898,11 @@ impl Component for ComposePane {
             let mut s = state.clone();
             let mut sel = selected_account.clone();
             let mut show_menu = show_account_menu.clone();
+            let mut active_signature = active_signature.clone();
+            let mut editable = editable.clone();
+            let mut formats = formats.clone();
+            let mut links = links.clone();
+            let is_new_message = is_new_message;
             let compose_key = self.compose_key.clone();
             EventHandler::new(move |(account_idx, _)| {
                 let old_account = *sel.read();
@@ -892,6 +923,39 @@ impl Component for ComposePane {
                         s.draft_pin.set(Some((compose_key.clone(), Some(0))));
                         s.draft_mail
                             .set(Some((account_idx, crate::mail::DRAFTS, 0)));
+                    }
+                }
+                if is_new_message {
+                    let account_id = s
+                        .store
+                        .read()
+                        .accounts
+                        .get(account_idx)
+                        .map(|account| account.id.clone());
+                    let next_signature = account_id.map_or_else(String::new, |account_id| {
+                        s.settings.read().email_signature(&account_id).to_string()
+                    });
+                    let previous_signature = active_signature.read().clone();
+                    if previous_signature != next_signature {
+                        let text = editable.editor().read().to_string();
+                        let body = DraftBody {
+                            formats: formats.read().clone(),
+                            links: links.read().clone(),
+                            text,
+                            ..DraftBody::default()
+                        };
+                        let body =
+                            replace_email_signature(body, &previous_signature, &next_signature);
+                        let mut editor = editable.editor_mut().write();
+                        editor.set(&body.text);
+                        let editor_len = editor.len_utf16_cu();
+                        if editor.cursor_pos() > editor_len {
+                            editor.selection_mut().move_to(editor_len);
+                            editor.selection_mut().set_as_cursor();
+                        }
+                        formats.set(body.formats);
+                        links.set(body.links);
+                        active_signature.set(next_signature);
                     }
                 }
                 sel.set(account_idx);
@@ -1737,6 +1801,403 @@ impl Component for ComposePane {
     }
 }
 
+#[derive(PartialEq)]
+pub(crate) struct EmailSignatureEditor {
+    pub(crate) state: AppState,
+    pub(crate) account_id: String,
+    pub(crate) value: String,
+}
+
+impl Component for EmailSignatureEditor {
+    fn render(&self) -> impl IntoElement {
+        let initial_body = email_signature_body(&self.value);
+        let mut editable = use_editable(|| initial_body.text.clone(), EditableConfig::new);
+        let formats: State<Vec<FormatFlags>> = use_state(|| {
+            let mut formats = initial_body.formats.clone();
+            formats.resize(initial_body.text.chars().count(), FormatFlags::default());
+            formats
+        });
+        let links = use_state(|| initial_body.links.clone());
+        let cursor_format = use_state(|| FormatFlags::default());
+        let show_link_bar = use_state(|| false);
+        let link_url = use_state(|| String::new());
+        let a11y_id = use_a11y();
+        let editor_focus = use_focus(a11y_id);
+        let editor_is_focused = editor_focus.read().is_focused();
+        let (cursor_blink_timeout, cursor_color) =
+            use_cursor_blink(editor_is_focused, DARK.accent.into());
+        let account_id = self.account_id.clone();
+        let state = self.state.clone();
+
+        let save_state = state.clone();
+        let save_account_id = account_id.clone();
+        let save = move || {
+            save_email_signature(
+                save_state.clone(),
+                &save_account_id,
+                editable,
+                formats,
+                links,
+            );
+        };
+
+        let toggle_style = |style| {
+            let save = save.clone();
+            EventHandler::new(move |_| {
+                toggle_format(editable, formats, cursor_format, style);
+                save();
+            })
+        };
+        let toggle_bold = toggle_style(Style::Bold);
+        let toggle_italic = toggle_style(Style::Italic);
+        let toggle_underline = toggle_style(Style::Underline);
+        let toggle_strikethrough = toggle_style(Style::Strikethrough);
+        let toggle_code = toggle_style(Style::Code);
+        let toggle_block = |kind| {
+            let save = save.clone();
+            EventHandler::new(move |_| {
+                toggle_block_format(editable, formats, kind);
+                save();
+            })
+        };
+        let toggle_link_bar: EventHandler<Event<PressEventData>> = {
+            let mut show = show_link_bar;
+            EventHandler::new(move |_| show.set(!show()))
+        };
+        let apply_link_press: EventHandler<Event<PressEventData>> = {
+            let mut show = show_link_bar;
+            let mut url_state = link_url;
+            let save = save.clone();
+            EventHandler::new(move |_| {
+                let url = url_state.read().trim().to_string();
+                if !url.is_empty() {
+                    apply_link(editable, formats, links, Some(url));
+                    save();
+                }
+                url_state.set(String::new());
+                show.set(false);
+                a11y_id.request_focus();
+            })
+        };
+        let remove_link_press: EventHandler<Event<PressEventData>> = {
+            let mut show = show_link_bar;
+            let save = save.clone();
+            EventHandler::new(move |_| {
+                apply_link(editable, formats, links, None);
+                save();
+                show.set(false);
+                a11y_id.request_focus();
+            })
+        };
+
+        let mut line_down_blink_timeout = cursor_blink_timeout;
+        let on_line_down: EventHandler<LineMouse> =
+            EventHandler::new(move |(row, holder, e): LineMouse| {
+                line_down_blink_timeout.reset();
+                a11y_id.request_focus();
+                editable.process_event(EditableEvent::Down {
+                    location: e.element_location,
+                    editor_line: EditorLine::Paragraph(row),
+                    holder: &holder,
+                });
+                if editable
+                    .editor()
+                    .read()
+                    .line(row)
+                    .is_some_and(|line| line.utf16_len() == 0)
+                {
+                    let position = {
+                        let editor = editable.editor().read();
+                        editor.char_to_utf16_cu(editor.line_to_char(row))
+                    };
+                    move_cursor_to(editable, position);
+                }
+            });
+        let mut line_move_blink_timeout = cursor_blink_timeout;
+        let on_line_move: EventHandler<LineMouse> =
+            EventHandler::new(move |(row, holder, e): LineMouse| {
+                line_move_blink_timeout.reset();
+                editable.process_event(EditableEvent::Move {
+                    location: e.element_location,
+                    editor_line: EditorLine::Paragraph(row),
+                    holder: &holder,
+                });
+            });
+
+        let text = editable.editor().read().to_string();
+        let cursor = editable.editor().read().cursor_pos();
+        let selection = editable
+            .editor()
+            .read()
+            .get_selection()
+            .map(|(start, end)| (start.min(end), start.max(end)))
+            .filter(|(start, end)| start != end);
+        let all_formats = formats.read().clone();
+        let (toolbar_fmt, link_active) = match selection {
+            Some((start, end)) => {
+                let slice: Vec<FormatFlags> = (start..end)
+                    .map(|index| all_formats.get(index).copied().unwrap_or_default())
+                    .collect();
+                (
+                    FormatFlags {
+                        bold: slice.iter().all(|format| format.bold),
+                        italic: slice.iter().all(|format| format.italic),
+                        underline: slice.iter().all(|format| format.underline),
+                        strikethrough: slice.iter().all(|format| format.strikethrough),
+                        code: slice.iter().all(|format| format.code),
+                        ..Default::default()
+                    },
+                    slice.iter().all(|format| format.link.is_some()),
+                )
+            }
+            None => (*cursor_format.read(), false),
+        };
+        let toolbar = rect()
+            .width(Size::fill())
+            .horizontal()
+            .content(Content::wrap_spacing(4.))
+            .cross_align(Alignment::Center)
+            .spacing(4.)
+            .child(format_button(BOLD, toolbar_fmt.bold, toggle_bold))
+            .child(format_button(ITALIC, toolbar_fmt.italic, toggle_italic))
+            .child(format_button(
+                UNDERLINE,
+                toolbar_fmt.underline,
+                toggle_underline,
+            ))
+            .child(format_button(
+                STRIKETHROUGH,
+                toolbar_fmt.strikethrough,
+                toggle_strikethrough,
+            ))
+            .child(format_button(CODE, toolbar_fmt.code, toggle_code))
+            .child(format_button(
+                HEADING_1,
+                false,
+                toggle_block(BlockKind::Heading(1)),
+            ))
+            .child(format_button(
+                HEADING_2,
+                false,
+                toggle_block(BlockKind::Heading(2)),
+            ))
+            .child(format_button(
+                HEADING_3,
+                false,
+                toggle_block(BlockKind::Heading(3)),
+            ))
+            .child(format_button(
+                HEADING_4,
+                false,
+                toggle_block(BlockKind::Heading(4)),
+            ))
+            .child(format_button(
+                HEADING_5,
+                false,
+                toggle_block(BlockKind::Heading(5)),
+            ))
+            .child(format_button(
+                HEADING_6,
+                false,
+                toggle_block(BlockKind::Heading(6)),
+            ))
+            .child(format_button(
+                LIST,
+                false,
+                toggle_block(BlockKind::List(ListKind::Unordered)),
+            ))
+            .child(format_button(
+                LIST_ORDERED,
+                false,
+                toggle_block(BlockKind::List(ListKind::Ordered)),
+            ))
+            .child(format_button(QUOTE, false, toggle_block(BlockKind::Quote)))
+            .child(format_button(LINK, link_active, toggle_link_bar));
+
+        let dark_input = InputColorsThemePartial::new()
+            .focus_background(Color::TRANSPARENT)
+            .focus_border_fill(Color::TRANSPARENT)
+            .border_fill(Color::TRANSPARENT)
+            .color(DARK.text)
+            .placeholder_color(DARK.muted);
+        let link_bar = if *show_link_bar.read() {
+            rect()
+                .width(Size::fill())
+                .horizontal()
+                .content(Content::Flex)
+                .cross_align(Alignment::Center)
+                .spacing(8.)
+                .child(label().text("URL").color(DARK.muted).font_size(12.))
+                .child(field_box(
+                    Input::new(link_url)
+                        .flat()
+                        .compact()
+                        .width(Size::fill())
+                        .theme_colors(dark_input),
+                ))
+                .child(format_button(CHECK, false, apply_link_press))
+                .child(format_button(CLOSE, false, remove_link_press))
+        } else {
+            rect()
+        };
+
+        let mut key_blink_timeout = cursor_blink_timeout;
+        let mut lines_column = rect()
+            .width(Size::fill())
+            .vertical()
+            .spacing(2.)
+            .a11y_id(a11y_id)
+            .a11y_focusable(true)
+            .on_global_pointer_up(move |_: Event<PointerEventData>| {
+                editable.process_event(EditableEvent::Release);
+            })
+            .on_key_down(move |e: Event<KeyboardEventData>| {
+                key_blink_timeout.reset();
+                let ctrl_or_meta = e.modifiers.ctrl() || e.modifiers.meta();
+                if ctrl_or_meta {
+                    if let Key::Character(ch) = &e.key {
+                        let lower = ch.to_lowercase();
+                        if lower.as_str() == "k" {
+                            let mut show = show_link_bar;
+                            show.set(true);
+                            e.prevent_default();
+                            e.stop_propagation();
+                            return;
+                        }
+                        let style = match lower.as_str() {
+                            "b" => Some(Style::Bold),
+                            "i" => Some(Style::Italic),
+                            "u" => Some(Style::Underline),
+                            "x" if e.modifiers.shift() => Some(Style::Strikethrough),
+                            "`" if e.modifiers.shift() => Some(Style::Code),
+                            _ => None,
+                        };
+                        if let Some(style) = style {
+                            toggle_format(editable, formats, cursor_format, style);
+                            save_email_signature(
+                                state.clone(),
+                                &account_id,
+                                editable,
+                                formats,
+                                links,
+                            );
+                            e.prevent_default();
+                            e.stop_propagation();
+                            return;
+                        }
+                        let editor_shortcut =
+                            matches!(lower.as_str(), "a" | "c" | "x" | "v" | "z" | "y");
+                        if !editor_shortcut && !e.modifiers.alt() {
+                            e.prevent_default();
+                            e.stop_propagation();
+                            return;
+                        }
+                    }
+                }
+
+                let before = editable.editor().read().to_string();
+                let editor_key = normalize_shortcut_key(&e.key, ctrl_or_meta && !e.modifiers.alt());
+                editable.process_event(EditableEvent::KeyDown {
+                    key: &editor_key,
+                    modifiers: e.modifiers,
+                    editor_line: Some(EditorLine::SingleParagraph),
+                    holder: None,
+                });
+                let after = editable.editor().read().to_string();
+                if before != after {
+                    let mut all_formats = formats;
+                    reconcile_formats(
+                        &mut all_formats.write(),
+                        &before,
+                        &after,
+                        *cursor_format.read(),
+                    );
+                    save_email_signature(state.clone(), &account_id, editable, formats, links);
+                }
+                if matches!(
+                    e.key,
+                    Key::Named(NamedKey::ArrowUp)
+                        | Key::Named(NamedKey::ArrowDown)
+                        | Key::Named(NamedKey::ArrowLeft)
+                        | Key::Named(NamedKey::ArrowRight)
+                        | Key::Named(NamedKey::PageUp)
+                        | Key::Named(NamedKey::PageDown)
+                        | Key::Named(NamedKey::Home)
+                        | Key::Named(NamedKey::End)
+                ) {
+                    e.stop_propagation();
+                }
+            })
+            .on_key_up(move |e: Event<KeyboardEventData>| {
+                editable.process_event(EditableEvent::KeyUp { key: &e.key });
+            });
+
+        let mut offset = 0usize;
+        for (row, line) in text.split('\n').enumerate() {
+            let chars: Vec<char> = line.chars().collect();
+            let line_start = offset;
+            let line_end = offset + chars.len();
+            offset = line_end + 1;
+            let cursor_col = if cursor >= line_start && cursor <= line_end {
+                editor_is_focused.then_some(cursor - line_start)
+            } else {
+                None
+            };
+            let highlight = selection.and_then(|(start, end)| {
+                let start = start.max(line_start);
+                let end = end.min(line_end);
+                (start < end).then_some((start - line_start, end - line_start))
+            });
+            let flags: Vec<FormatFlags> = (line_start..line_end)
+                .map(|index| all_formats.get(index).copied().unwrap_or_default())
+                .collect();
+            let display = if chars.is_empty() {
+                " ".to_string()
+            } else {
+                chars.iter().collect()
+            };
+            lines_column = lines_column.child(EditorLineView {
+                row,
+                text: display,
+                flags,
+                cursor_col,
+                cursor_color,
+                highlight,
+                on_down: on_line_down.clone(),
+                on_move: on_line_move.clone(),
+            });
+        }
+
+        let mut container_blink_timeout = cursor_blink_timeout;
+        let editor_height = (text.lines().count() as f32 * 22. + 20.).clamp(84., 180.);
+        let editor = rect()
+            .width(Size::fill())
+            .height(Size::px(editor_height))
+            .padding(6.)
+            .corner_radius(8.)
+            .background(Fill::from(DARK.panel))
+            .border(Border::new().fill(DARK.divider).width(1.))
+            .on_mouse_down(move |_: Event<MouseEventData>| {
+                container_blink_timeout.reset();
+                a11y_id.request_focus();
+                let len = editable.editor().read().to_string().chars().count();
+                move_cursor_to(editable, len);
+            })
+            .child(lines_column);
+
+        rect()
+            .width(Size::fill())
+            .vertical()
+            .spacing(6.)
+            .on_key_down(|e: Event<KeyboardEventData>| {
+                e.stop_propagation();
+            })
+            .child(toolbar)
+            .child(link_bar)
+            .child(editor)
+    }
+}
+
 /// One line of the message as its own paragraph (so images can sit between lines).
 #[derive(PartialEq, Clone)]
 struct EditorLineView {
@@ -2282,6 +2743,112 @@ fn html_escape(s: &str) -> String {
         }
     }
     out
+}
+
+const EMAIL_SIGNATURE_HTML_PREFIX: &str = "photon-mail-html-v1:";
+
+fn email_signature_body(signature: &str) -> DraftBody {
+    if let Some(html) = signature.strip_prefix(EMAIL_SIGNATURE_HTML_PREFIX) {
+        html_to_editor(html, &[])
+    } else {
+        DraftBody {
+            text: signature.to_string(),
+            formats: signature.chars().map(|_| FormatFlags::default()).collect(),
+            ..DraftBody::default()
+        }
+    }
+}
+
+fn trim_draft_body(mut body: DraftBody) -> DraftBody {
+    let chars: Vec<char> = body.text.chars().collect();
+    let start = chars
+        .iter()
+        .position(|ch| !ch.is_whitespace())
+        .unwrap_or(chars.len());
+    let end = chars
+        .iter()
+        .rposition(|ch| !ch.is_whitespace())
+        .map_or(start, |index| index + 1);
+    body.formats.resize(chars.len(), FormatFlags::default());
+    body.text = chars[start..end].iter().collect();
+    body.formats = body.formats[start..end].to_vec();
+    body
+}
+
+fn append_email_signature(mut body: DraftBody, signature: &str) -> DraftBody {
+    let signature = trim_draft_body(email_signature_body(signature));
+    if signature.text.is_empty() {
+        return body;
+    }
+
+    let body_is_empty = body.text.trim().is_empty();
+    if body_is_empty {
+        body.text.clear();
+        body.formats.clear();
+        body.links.clear();
+    } else {
+        body.text.push_str("\n\n");
+        body.formats
+            .extend([FormatFlags::default(), FormatFlags::default()]);
+    }
+
+    let link_offset = body.links.len();
+    body.links.extend(signature.links);
+    body.text.push_str(&signature.text);
+    body.formats
+        .extend(signature.formats.into_iter().map(|mut format| {
+            format.link = format.link.map(|link| link + link_offset);
+            format
+        }));
+    body
+}
+
+fn replace_email_signature(
+    mut body: DraftBody,
+    previous_signature: &str,
+    next_signature: &str,
+) -> DraftBody {
+    let previous = trim_draft_body(email_signature_body(previous_signature));
+    if !previous.text.is_empty()
+        && let Some(start_byte) = body.text.rfind(&previous.text)
+    {
+        let chars: Vec<char> = body.text.chars().collect();
+        let start = body.text[..start_byte].chars().count();
+        let end = start + previous.text.chars().count();
+        let remove_start = if start >= 2 && chars[start - 2..start] == ['\n', '\n'] {
+            start - 2
+        } else {
+            start
+        };
+        body.formats.resize(chars.len(), FormatFlags::default());
+        body.formats.drain(remove_start..end);
+        body.text = chars[..remove_start]
+            .iter()
+            .chain(chars[end..].iter())
+            .collect();
+    }
+    append_email_signature(body, next_signature)
+}
+
+fn save_email_signature(
+    mut state: AppState,
+    account_id: &str,
+    editable: UseEditable,
+    formats: State<Vec<FormatFlags>>,
+    links: State<Vec<String>>,
+) {
+    let text = editable.editor().read().to_string();
+    let value = if text.trim().is_empty() {
+        String::new()
+    } else {
+        let mut formats = formats.read().clone();
+        formats.resize(text.chars().count(), FormatFlags::default());
+        format!(
+            "{EMAIL_SIGNATURE_HTML_PREFIX}{}",
+            build_html_body_with_images(&text, &formats, &links.read(), &[])
+        )
+    };
+    state.update_settings(|settings| settings.set_email_signature(account_id, value));
 }
 
 /// Converts bold, italic, underline, and links to inline HTML tags.
@@ -3026,6 +3593,106 @@ fn decode_data_uri(uri: &str) -> Option<(String, Vec<u8>)> {
 mod tests {
     use super::*;
     use freya::text_edit::{EditorHistory, RopeEditor, TextSelection};
+
+    #[test]
+    fn email_signature_is_appended_without_a_separator_and_blank_signatures_are_ignored() {
+        let signature = append_email_signature(DraftBody::default(), "Best,\nAlex");
+        assert_eq!(signature.text, "Best,\nAlex");
+        assert!(
+            signature
+                .formats
+                .iter()
+                .all(|format| *format == FormatFlags::default())
+        );
+
+        let body = DraftBody {
+            text: "Hello".to_string(),
+            formats: vec![FormatFlags::default(); 5],
+            ..DraftBody::default()
+        };
+        let combined = append_email_signature(body.clone(), "Best,\nAlex");
+        assert_eq!(combined.text, "Hello\n\nBest,\nAlex");
+        assert!(!combined.text.contains("-- "));
+        assert_eq!(
+            append_email_signature(body.clone(), "  \n ").text,
+            body.text
+        );
+    }
+
+    #[test]
+    fn rich_email_signature_keeps_text_formatting_and_links_when_appended() {
+        let value = format!(
+            "{EMAIL_SIGNATURE_HTML_PREFIX}<strong>Best</strong><br><a href=\"https://example.com\">Photon</a>"
+        );
+        let signature = append_email_signature(DraftBody::default(), &value);
+        assert_eq!(signature.text, "Best\nPhoton");
+        assert!(signature.formats[..4].iter().all(|format| format.bold));
+        assert!(
+            signature.formats[5..]
+                .iter()
+                .all(|format| format.link == Some(0))
+        );
+
+        let html =
+            build_html_body_with_images(&signature.text, &signature.formats, &signature.links, &[]);
+        assert!(html.contains("<strong>Best</strong>"));
+        assert!(html.contains("<a href=\"https://example.com\">Photon</a>"));
+    }
+
+    #[test]
+    fn changing_sender_replaces_rich_signature_and_preserves_message_formatting() {
+        let previous = format!(
+            "{EMAIL_SIGNATURE_HTML_PREFIX}<em>Best</em> <a href=\"https://old.example\">Alex</a>"
+        );
+        let next = format!(
+            "{EMAIL_SIGNATURE_HTML_PREFIX}<strong>Thanks</strong><br><a href=\"https://new.example\">Morgan</a>"
+        );
+        let mut body_format = FormatFlags::default();
+        body_format.bold = true;
+        let body = DraftBody {
+            text: "Hello".to_string(),
+            formats: vec![body_format; 5],
+            links: vec!["https://body.example".to_string()],
+            ..DraftBody::default()
+        };
+        let composed = append_email_signature(body, &previous);
+        let switched = replace_email_signature(composed, &previous, &next);
+
+        assert_eq!(switched.text, "Hello\n\nThanks\nMorgan");
+        assert!(switched.formats[..5].iter().all(|format| format.bold));
+        assert!(
+            switched.formats[14..20]
+                .iter()
+                .all(|format| format.link == Some(2))
+        );
+        assert_eq!(
+            switched.links,
+            [
+                "https://body.example",
+                "https://old.example",
+                "https://new.example"
+            ]
+        );
+    }
+
+    #[test]
+    fn changing_sender_can_remove_or_add_a_signature() {
+        let composed = append_email_signature(DraftBody::default(), "Best, Alex");
+        let without_signature = replace_email_signature(composed, "Best, Alex", "");
+        assert!(without_signature.text.is_empty());
+
+        let with_signature = replace_email_signature(without_signature, "", "Thanks, Morgan");
+        assert_eq!(with_signature.text, "Thanks, Morgan");
+    }
+
+    #[test]
+    fn legacy_signature_text_is_not_interpreted_as_html() {
+        let signature = append_email_signature(DraftBody::default(), "<Best & Alex>");
+        assert_eq!(signature.text, "<Best & Alex>");
+        let html =
+            build_html_body_with_images(&signature.text, &signature.formats, &signature.links, &[]);
+        assert!(html.contains("&lt;Best &amp; Alex&gt;"));
+    }
 
     #[test]
     fn ctrl_a_with_caps_lock_selects_all_without_inserting_text() {

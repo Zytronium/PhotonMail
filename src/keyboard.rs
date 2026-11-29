@@ -54,13 +54,14 @@ pub fn handle_key(
         return false;
     }
 
+    let view = *state.view.read();
     let key = &event.key;
     let modifiers = &event.modifiers;
 
     // --- Compose is open: the editor and inputs own the keyboard. ---
     // Only Escape and Ctrl+Enter are handled globally; everything else is
     // left alone so typing, Enter, Ctrl+C/V/A, Ctrl+B/I/U etc. reach the editor.
-    if matches!(*state.view.read(), View::Compose) {
+    if matches!(view, View::Compose) {
         focus.area = FocusArea::Compose;
         return match handle_compose(key, modifiers, state, &mut focus.area) {
             HandleResult::Consumed => {
@@ -75,37 +76,45 @@ pub fn handle_key(
         };
     }
 
-    // --- Ctrl/Cmd shortcuts (work from any focus area) ---
-    if modifiers.ctrl() || modifiers.meta() {
-        let consumed = handle_ctrl_shortcut(key, state, &mut focus.area);
-        if consumed {
-            // Only block the default behavior when we actually handled it,
-            // so Ctrl+C / Ctrl+V / Ctrl+A keep working in text inputs.
-            event.prevent_default();
-            focus.keyboard_active = true;
+    if should_handle_mail_shortcuts(view) {
+        // --- Ctrl/Cmd shortcuts (work from any focus area) ---
+        if modifiers.ctrl() || modifiers.meta() {
+            let consumed = handle_ctrl_shortcut(key, state, &mut focus.area);
+            if consumed {
+                // Only block the default behavior when we actually handled it,
+                // so Ctrl+C / Ctrl+V / Ctrl+A keep working in text inputs.
+                event.prevent_default();
+                focus.keyboard_active = true;
+            }
+            return consumed;
         }
-        return consumed;
+
+        // --- Focus-area-specific handling ---
+        let result = match focus.area {
+            FocusArea::MessageList => handle_message_list(key, modifiers, state, &mut focus.area),
+            FocusArea::Sidebar => handle_sidebar(key, modifiers, state, &mut focus.area),
+            FocusArea::Reader => handle_reader(key, modifiers, state, &mut focus.area),
+            // Compose is handled above, but keep the arm for exhaustiveness.
+            FocusArea::Compose => HandleResult::Ignored,
+        };
+        return match result {
+            HandleResult::Consumed => {
+                focus.keyboard_active = true;
+                true
+            }
+            HandleResult::Unfocus => {
+                focus.keyboard_active = false;
+                true
+            }
+            HandleResult::Ignored => false,
+        };
     }
 
-    // --- Focus-area-specific handling ---
-    let result = match focus.area {
-        FocusArea::MessageList => handle_message_list(key, modifiers, state, &mut focus.area),
-        FocusArea::Sidebar => handle_sidebar(key, modifiers, state, &mut focus.area),
-        FocusArea::Reader => handle_reader(key, modifiers, state, &mut focus.area),
-        // Compose is handled above, but keep the arm for exhaustiveness.
-        FocusArea::Compose => HandleResult::Ignored,
-    };
-    match result {
-        HandleResult::Consumed => {
-            focus.keyboard_active = true;
-            true
-        }
-        HandleResult::Unfocus => {
-            focus.keyboard_active = false;
-            true
-        }
-        HandleResult::Ignored => false,
-    }
+    false
+}
+
+fn should_handle_mail_shortcuts(view: View) -> bool {
+    matches!(view, View::Mail)
 }
 
 // ---------------------------------------------------------------------------
@@ -446,5 +455,21 @@ fn handle_compose(
         }
         // Everything else (typing, Enter, Tab, Ctrl+C/V/A/B/I/U...) goes to the editor.
         _ => HandleResult::Ignored,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_handle_mail_shortcuts;
+    use crate::state::View;
+
+    #[test]
+    fn mail_shortcuts_are_disabled_in_settings_views() {
+        assert!(should_handle_mail_shortcuts(View::Mail));
+        assert!(!should_handle_mail_shortcuts(View::Preferences));
+        assert!(!should_handle_mail_shortcuts(View::Settings(0)));
+        assert!(!should_handle_mail_shortcuts(View::AddAccount));
+        assert!(!should_handle_mail_shortcuts(View::EditAccount(0)));
+        assert!(!should_handle_mail_shortcuts(View::Compose));
     }
 }
