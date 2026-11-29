@@ -44,6 +44,7 @@ pub struct AppState {
     pub account: State<Option<usize>>, // None = all accounts
     pub folder: State<usize>,
     pub selected: State<Option<usize>>,
+    pub bulk_selected: State<HashSet<usize>>,
     pub store: State<Store>,        // accounts + message headers/bodies
     pub engine: State<Engine>,      // channel to the background IMAP workers
     pub expanded: State<Vec<bool>>, // per-account sidebar group (missing = open)
@@ -187,6 +188,7 @@ pub fn use_app_state() -> AppState {
         account: use_state(|| None),
         folder: use_state(|| 0),
         selected: use_state(|| None),
+        bulk_selected: use_state(HashSet::new),
         store,
         engine,
         expanded: use_state(Vec::new),
@@ -499,6 +501,14 @@ fn start_event_pump(app: AppState, cache_writer: Option<CacheWriter>) {
                 app.selected
                     .set(selected.and_then(|selected| remap.get(selected).copied().flatten()));
 
+                let bulk_selected = app.bulk_selected.read().clone();
+                app.bulk_selected.set(
+                    bulk_selected
+                        .into_iter()
+                        .filter_map(|index| remap.get(index).copied().flatten())
+                        .collect(),
+                );
+
                 let preview = *app.attachment_preview_mail.read();
                 if let Some(preview) = preview {
                     if let Some(Some(new_index)) = remap.get(preview) {
@@ -508,6 +518,17 @@ fn start_event_pump(app: AppState, cache_writer: Option<CacheWriter>) {
                         app.attachment_preview_open.set(false);
                     }
                 }
+            }
+            let bulk_selected = app.bulk_selected.read().clone();
+            let valid_bulk_selected = {
+                let store = app.store.read();
+                bulk_selected
+                    .into_iter()
+                    .filter(|&index| store.mails.get(index).is_some_and(|mail| !mail.removed))
+                    .collect::<HashSet<_>>()
+            };
+            if *app.bulk_selected.read() != valid_bulk_selected {
+                app.bulk_selected.set(valid_bulk_selected);
             }
             if added {
                 // A new account just finished signing in: show its inbox.
@@ -847,6 +868,7 @@ impl AppState {
     pub fn go(&mut self, account: Option<usize>, folder: usize) {
         self.cancel_mark_read_timer();
         self.unread_filter_selection.set(None);
+        self.clear_bulk_selection();
         self.account.set(account);
         self.folder.set(folder);
         self.starred_only.set(false);
@@ -864,6 +886,7 @@ impl AppState {
     pub fn go_starred(&mut self, account: usize) {
         self.cancel_mark_read_timer();
         self.unread_filter_selection.set(None);
+        self.clear_bulk_selection();
         self.account.set(Some(account));
         self.folder.set(INBOX);
         self.starred_only.set(true);
@@ -873,6 +896,7 @@ impl AppState {
     pub fn go_global_starred(&mut self) {
         self.cancel_mark_read_timer();
         self.unread_filter_selection.set(None);
+        self.clear_bulk_selection();
         self.account.set(None);
         self.folder.set(INBOX);
         self.starred_only.set(true);
@@ -882,6 +906,8 @@ impl AppState {
     pub fn set_view(&self, view: View) {
         if *self.view.peek() != view {
             self.cancel_mark_read_timer();
+            let mut bulk_selected = self.bulk_selected.clone();
+            bulk_selected.write().clear();
         }
         let mut current_view = self.view.clone();
         current_view.set(view);
@@ -896,8 +922,23 @@ impl AppState {
     pub fn set_unread_only(&mut self, unread_only: bool) {
         if *self.unread_only.read() != unread_only {
             self.unread_filter_selection.set(None);
+            self.clear_bulk_selection();
             self.unread_only.set(unread_only);
         }
+    }
+
+    pub fn toggle_bulk_selection(&mut self, index: usize) {
+        let mut selected = self.bulk_selected.write();
+        toggle_index_selection(&mut selected, index);
+    }
+
+    pub fn set_bulk_selection(&mut self, indices: &[usize], selected: bool) {
+        let mut bulk_selected = self.bulk_selected.write();
+        set_visible_selection(&mut bulk_selected, indices, selected);
+    }
+
+    pub fn clear_bulk_selection(&mut self) {
+        self.bulk_selected.write().clear();
     }
 
     /// Select a mail and fetch its body if it isn't already cached. Unread messages
@@ -1028,6 +1069,7 @@ impl AppState {
         if folder == to {
             return;
         }
+        self.bulk_selected.write().remove(&i);
         if demo || uid == 0 {
             // Demo mail has no server: just file it locally.
             self.store.write().mails[i].folder = to;
@@ -1040,12 +1082,25 @@ impl AppState {
     }
 
     pub fn toggle_read(&mut self, i: usize) {
+        let unread = self
+            .store
+            .read()
+            .mails
+            .get(i)
+            .is_some_and(|mail| mail.unread);
+        self.set_unread(i, !unread);
+    }
+
+    pub fn set_unread(&mut self, i: usize, unread: bool) {
         let (account, folder, uid, now_unread) = {
             let mut store = self.store.write();
             let Some(m) = store.mails.get_mut(i) else {
                 return;
             };
-            m.unread = !m.unread;
+            if m.unread == unread {
+                return;
+            }
+            m.unread = unread;
             (m.account, m.folder, m.uid, m.unread)
         };
         if uid != 0 {
@@ -1058,6 +1113,52 @@ impl AppState {
                 },
             );
         }
+    }
+
+    pub fn bulk_archive(&mut self, indices: &[usize]) {
+        let all_archived = !indices.is_empty()
+            && indices.iter().all(|index| {
+                self.store
+                    .read()
+                    .mails
+                    .get(*index)
+                    .is_some_and(|mail| mail.folder == ARCHIVE)
+            });
+        let destination = if all_archived { INBOX } else { ARCHIVE };
+        for &index in indices {
+            self.move_mail(index, destination);
+        }
+        self.clear_bulk_selection();
+    }
+
+    pub fn bulk_spam(&mut self, indices: &[usize]) {
+        let all_spam = !indices.is_empty()
+            && indices.iter().all(|index| {
+                self.store
+                    .read()
+                    .mails
+                    .get(*index)
+                    .is_some_and(|mail| mail.folder == SPAM)
+            });
+        let destination = if all_spam { INBOX } else { SPAM };
+        for &index in indices {
+            self.move_mail(index, destination);
+        }
+        self.clear_bulk_selection();
+    }
+
+    pub fn bulk_trash(&mut self, indices: &[usize]) {
+        for &index in indices {
+            self.trash(index);
+        }
+        self.clear_bulk_selection();
+    }
+
+    pub fn bulk_set_unread(&mut self, indices: &[usize], unread: bool) {
+        for &index in indices {
+            self.set_unread(index, unread);
+        }
+        self.clear_bulk_selection();
     }
 
     pub fn toggle_star(&mut self, i: usize) {
@@ -1571,9 +1672,27 @@ fn visible_selection(selected: Option<usize>, visible: &[usize]) -> Option<usize
     selected.filter(|selected| visible.contains(selected))
 }
 
+fn toggle_index_selection(selected: &mut HashSet<usize>, index: usize) {
+    if !selected.remove(&index) {
+        selected.insert(index);
+    }
+}
+
+fn set_visible_selection(selected: &mut HashSet<usize>, indices: &[usize], select: bool) {
+    if select {
+        selected.extend(indices.iter().copied());
+    } else {
+        selected.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{visible_mail_indices, visible_selection};
+    use std::collections::HashSet;
+
+    use super::{
+        set_visible_selection, toggle_index_selection, visible_mail_indices, visible_selection,
+    };
     use crate::{
         mail::{ARCHIVE, INBOX, SPAM, TRASH},
         model::Store,
@@ -1715,5 +1834,20 @@ mod tests {
     fn selection_opens_only_when_message_is_visible() {
         assert_eq!(visible_selection(Some(1), &[0, 1]), Some(1));
         assert_eq!(visible_selection(Some(1), &[0]), None);
+    }
+
+    #[test]
+    fn bulk_selection_supports_row_toggles_and_selecting_or_clearing_all() {
+        let mut selected = HashSet::from([9]);
+
+        toggle_index_selection(&mut selected, 1);
+        assert_eq!(selected, HashSet::from([1, 9]));
+        toggle_index_selection(&mut selected, 1);
+        assert_eq!(selected, HashSet::from([9]));
+
+        set_visible_selection(&mut selected, &[1, 2, 3], true);
+        assert_eq!(selected, HashSet::from([1, 2, 3, 9]));
+        set_visible_selection(&mut selected, &[1, 2, 3], false);
+        assert!(selected.is_empty());
     }
 }

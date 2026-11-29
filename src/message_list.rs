@@ -229,6 +229,7 @@ impl Component for MessageList {
             .clone();
         let previous_progress = search_progress.read().clone();
         if previous_progress.query != query || previous_progress.scope != scope {
+            state.clear_bulk_selection();
             let generation = previous_progress.generation.wrapping_add(1);
             let progress = SearchProgress {
                 query: query.clone(),
@@ -350,6 +351,138 @@ impl Component for MessageList {
             FOLDERS.get(fol).copied().unwrap_or("Inbox").to_string()
         };
         let shown = visible.len();
+        let selected_indices = {
+            let selected = state.bulk_selected.read();
+            visible
+                .iter()
+                .copied()
+                .filter(|index| selected.contains(index))
+                .collect::<Vec<_>>()
+        };
+        let all_selected = !visible.is_empty() && selected_indices.len() == visible.len();
+
+        let mut s_bulk_select = state;
+        let visible_for_selection = visible.clone();
+        let select_all_on_press: EventHandler<Event<PressEventData>> = (move |_| {
+            s_bulk_select.set_bulk_selection(&visible_for_selection, true);
+        })
+        .into();
+        let mut s_bulk_deselect = state;
+        let visible_for_deselection = visible.clone();
+        let deselect_all_on_press: EventHandler<Event<PressEventData>> = (move |_| {
+            s_bulk_deselect.set_bulk_selection(&visible_for_deselection, false);
+        })
+        .into();
+        let selection_toolbar = rect()
+            .horizontal()
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(8.)
+            .child(Chip {
+                text: "Select all".to_string(),
+                active: all_selected,
+                on_press: select_all_on_press,
+            })
+            .child(Chip {
+                text: "Deselect all".to_string(),
+                active: !selected_indices.is_empty(),
+                on_press: deselect_all_on_press,
+            })
+            .child(
+                label()
+                    .text(format!("{} selected", selected_indices.len()))
+                    .color(DARK.muted)
+                    .font_size(12.),
+            );
+
+        let bulk_actions = if selected_indices.is_empty() {
+            None
+        } else {
+            let selected_in_archive = {
+                let store = state.store.read();
+                selected_indices.iter().all(|index| {
+                    store
+                        .mails
+                        .get(*index)
+                        .is_some_and(|mail| mail.folder == ARCHIVE_FOLDER)
+                })
+            };
+            let selected_in_spam = {
+                let store = state.store.read();
+                selected_indices.iter().all(|index| {
+                    store
+                        .mails
+                        .get(*index)
+                        .is_some_and(|mail| mail.folder == SPAM_FOLDER)
+                })
+            };
+            let (read_action_label, target_unread) =
+                bulk_read_action(selected_indices.iter().map(|&index| state.is_unread(index)));
+
+            let mut s_bulk_archive = state;
+            let archive_indices = selected_indices.clone();
+            let archive_on_press: EventHandler<Event<PressEventData>> = (move |_| {
+                s_bulk_archive.bulk_archive(&archive_indices);
+            })
+            .into();
+
+            let mut s_bulk_spam = state;
+            let spam_indices = selected_indices.clone();
+            let spam_on_press: EventHandler<Event<PressEventData>> = (move |_| {
+                s_bulk_spam.bulk_spam(&spam_indices);
+            })
+            .into();
+
+            let mut s_bulk_trash = state;
+            let trash_indices = selected_indices.clone();
+            let trash_on_press: EventHandler<Event<PressEventData>> = (move |_| {
+                s_bulk_trash.bulk_trash(&trash_indices);
+            })
+            .into();
+
+            let mut s_bulk_read = state;
+            let read_indices = selected_indices.clone();
+            let read_on_press: EventHandler<Event<PressEventData>> = (move |_| {
+                s_bulk_read.bulk_set_unread(&read_indices, target_unread);
+            })
+            .into();
+
+            Some(
+                rect()
+                    .horizontal()
+                    .content(Content::Flex)
+                    .cross_align(Alignment::Center)
+                    .spacing(6.)
+                    .child(Chip {
+                        text: if selected_in_archive {
+                            "Unarchive".to_string()
+                        } else {
+                            "Archive".to_string()
+                        },
+                        active: false,
+                        on_press: archive_on_press,
+                    })
+                    .child(Chip {
+                        text: if selected_in_spam {
+                            "Not spam".to_string()
+                        } else {
+                            "Spam".to_string()
+                        },
+                        active: false,
+                        on_press: spam_on_press,
+                    })
+                    .child(Chip {
+                        text: "Trash".to_string(),
+                        active: false,
+                        on_press: trash_on_press,
+                    })
+                    .child(Chip {
+                        text: read_action_label.to_string(),
+                        active: false,
+                        on_press: read_on_press,
+                    }),
+            )
+        };
 
         let heading = rect()
             .width(Size::fill())
@@ -400,7 +533,9 @@ impl Component for MessageList {
                         active: unread_only,
                         on_press: chip_on_press,
                     }),
-            );
+            )
+            .child(selection_toolbar)
+            .maybe_child(bulk_actions);
 
         let body = if visible.is_empty() {
             if query_text.trim().is_empty() {
@@ -482,6 +617,7 @@ impl PartialEq for MessageRow {
 impl Component for MessageRow {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
+        let mut avatar_hovering = use_state(|| false);
         let state = self.state;
         let i = self.i;
         let (m, account) = {
@@ -492,7 +628,9 @@ impl Component for MessageRow {
             let account = store.accounts[m.account].clone();
             (m, account)
         };
-        let selected = *state.selected.read() == Some(i);
+        let open_selected = *state.selected.read() == Some(i);
+        let bulk_selected = state.bulk_selected.read().contains(&i);
+        let avatar_hovered = avatar_hovering();
         let unread = state.is_unread(i);
         let unified = state.account.read().is_none();
         let weight = if unread {
@@ -500,7 +638,7 @@ impl Component for MessageRow {
         } else {
             FontWeight::NORMAL
         };
-        let bg = if selected {
+        let bg = if open_selected || bulk_selected {
             Some(crate::grain::selected())
         } else if hovering() {
             Some(crate::grain::hover())
@@ -516,6 +654,7 @@ impl Component for MessageRow {
         let mut s_trash = state;
         let mut s_read = state;
         let mut s_star = state;
+        let mut s_bulk_select = state;
 
         // Date, or quick actions while hovering. Same fixed height in both states.
         // Use inline buttons without pointer handlers to avoid flicker — IconButton's
@@ -722,13 +861,45 @@ impl Component for MessageRow {
                         rect().width(Size::px(8.)).height(Size::px(8.))
                     }),
             )
-            .child(ProfileAvatar {
-                name: display_name,
-                email: first_email_address(&display_email).to_string(),
-                color: account.color,
-                size: 36.,
-                state,
-            })
+            .child(
+                rect()
+                    .width(Size::px(36.))
+                    .height(Size::px(36.))
+                    .corner_radius(18.)
+                    .background(if bulk_selected {
+                        DARK.accent
+                    } else if avatar_hovered {
+                        DARK.hover
+                    } else {
+                        account.color
+                    })
+                    .center()
+                    .cursor(freya::winit::window::CursorIcon::Pointer)
+                    .on_pointer_enter(move |_| avatar_hovering.set(true))
+                    .on_pointer_leave(move |_| avatar_hovering.set(false))
+                    .on_press(move |e: Event<PressEventData>| {
+                        e.stop_propagation();
+                        s_bulk_select.toggle_bulk_selection(i);
+                    })
+                    .maybe_child((bulk_selected || avatar_hovered).then(|| {
+                        icon(
+                            CHECK,
+                            20.,
+                            if bulk_selected {
+                                DARK.accent_text
+                            } else {
+                                DARK.accent
+                            },
+                        )
+                    }))
+                    .maybe_child((!bulk_selected && !avatar_hovered).then(|| ProfileAvatar {
+                        name: display_name,
+                        email: first_email_address(&display_email).to_string(),
+                        color: account.color,
+                        size: 36.,
+                        state,
+                    })),
+            )
             .child(
                 rect()
                     .width(Size::flex(1.))
@@ -754,10 +925,23 @@ impl Component for MessageRow {
     }
 }
 
+fn bulk_read_action(unread_states: impl IntoIterator<Item = bool>) -> (&'static str, bool) {
+    let mark_as_unread = !unread_states.into_iter().any(|unread| unread);
+    (
+        if mark_as_unread {
+            "Mark unread"
+        } else {
+            "Mark read"
+        },
+        mark_as_unread,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        SearchProgress, clamped_message_window_start, first_email_address, message_window, target_window_start, top_visible_row,
+        SearchProgress, bulk_read_action, clamped_message_window_start, first_email_address,
+        message_window, target_window_start, top_visible_row,
     };
 
     #[test]
@@ -839,6 +1023,12 @@ mod tests {
             "alice@example.test"
         );
         assert_eq!(first_email_address(""), "");
+    }
+
+    #[test]
+    fn bulk_read_action_targets_the_opposite_read_state() {
+        assert_eq!(bulk_read_action([false, false]), ("Mark unread", true));
+        assert_eq!(bulk_read_action([true, false]), ("Mark read", false));
     }
 }
 
