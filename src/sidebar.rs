@@ -6,8 +6,8 @@ use crate::{
     mail::SPAM as SPAM_FOLDER,
     model::Summary,
     state::{AppState, View},
-    theme::{DARK, Rgb},
-    widgets::{IconButton, badge, divider, dot, icon},
+    theme::{Rgb, DARK},
+    widgets::{badge, divider, dot, icon, IconButton},
 };
 
 #[derive(PartialEq)]
@@ -97,6 +97,7 @@ impl Component for Sidebar {
                 .into();
             rows.push(rect().child(GroupHeader {
                 name: a.name.clone(),
+                email: a.addr.clone(),
                 color: a.color,
                 open,
                 active: view == View::Settings(i),
@@ -295,6 +296,7 @@ impl Component for SectionHeader {
 #[derive(Clone)]
 struct GroupHeader {
     name: String,
+    email: String,
     color: Rgb,
     open: bool,
     active: bool,
@@ -316,6 +318,7 @@ impl Component for GroupHeader {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
         let name = self.name.clone();
+        let email = self.email.clone();
         let color = self.color;
         let open = self.open;
         let active = self.active;
@@ -368,6 +371,25 @@ impl Component for GroupHeader {
                 color: DARK.muted,
                 on_press: gear_on_press,
             });
+        }
+        if hovering() {
+            r = r.child(
+                rect()
+                    .layer(Layer::Overlay)
+                    .position(Position::new_absolute().top(26.).left(28.))
+                    .width(Size::auto())
+                    .padding((6., 8., 6., 8.))
+                    .corner_radius(6.)
+                    .background(DARK.panel)
+                    .child(
+                        label()
+                            .text(email)
+                            .max_lines(1)
+                            .width(Size::auto())
+                            .color(DARK.text)
+                            .font_size(11.),
+                    ),
+            );
         }
         r
     }

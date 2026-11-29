@@ -210,6 +210,7 @@ pub struct HtmlAnalysis {
 
 /// Sanitize HTML content for safe rendering in an email client, blocking
 /// external resources unless the user explicitly chooses to load them.
+#[cfg(test)]
 pub fn sanitize_html(html: &str) -> HtmlAnalysis {
     sanitize_html_for_theme(html, ThemeMode::Dark)
 }

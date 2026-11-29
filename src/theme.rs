@@ -131,6 +131,7 @@ impl BackgroundHue {
         }
     }
 
+    #[cfg(test)]
     pub const fn rgb(self) -> Rgb {
         Self::ALL[self.index()].2
     }

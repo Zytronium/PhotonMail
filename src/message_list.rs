@@ -281,7 +281,7 @@ impl Component for MessageList {
             let live = Rc::downgrade(&live_window);
             let mut window_start_state = message_window_start.clone();
             let list_generation_state = list_generation.clone();
-            let mut scroll_controller = scroll_controller;
+            let scroll_controller = scroll_controller;
             move || {
                 spawn(async move {
                     loop {

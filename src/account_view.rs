@@ -1856,7 +1856,7 @@ struct ProviderChoice {
 impl Component for ProviderChoice {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
-        let mut show_yahoo_warning = use_state(|| false);
+        let show_yahoo_warning = use_state(|| false);
         let mut title_row = rect()
             .horizontal()
             .cross_align(Alignment::Center)
