@@ -1,21 +1,10 @@
-use std::sync::mpsc::{
-    Sender,
-    channel,
-};
+use std::sync::mpsc::{Sender, channel};
 
-use blitz_traits::net::{
-    Bytes,
-    NetHandler,
-    NetProvider,
-    Request,
-};
+use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use futures_channel::mpsc::unbounded;
 use url::Url;
 
-use crate::{
-    cache::ResourceCache,
-    net::HttpNetProvider,
-};
+use crate::{cache::ResourceCache, net::HttpNetProvider};
 
 struct CaptureHandler(Sender<(String, Bytes)>);
 
@@ -26,7 +15,7 @@ impl NetHandler for CaptureHandler {
 }
 
 #[test]
-fn cached_resources_are_delivered_immediately_across_providers() {
+fn cached_resources_are_queued_for_background_delivery() {
     let cache = ResourceCache::default();
     let (fetch, mut requests) = unbounded();
     let first = HttpNetProvider {
@@ -40,8 +29,21 @@ fn cached_resources_are_delivered_immediately_across_providers() {
 
     for provider in [first, second] {
         let (sender, received) = channel();
-        provider.fetch(0, Request::get(url.clone()), Box::new(CaptureHandler(sender)));
-        assert_eq!(received.try_recv().unwrap(), (url.to_string(), bytes.clone()));
+        provider.fetch(
+            0,
+            Request::get(url.clone()),
+            Box::new(CaptureHandler(sender)),
+        );
+        assert!(received.try_recv().is_err());
+        let (queued_url, handler, cached_bytes) = requests.try_recv().unwrap();
+        assert_eq!(queued_url, url);
+        let cached_bytes = cached_bytes.unwrap();
+        assert_eq!(cached_bytes, bytes);
+        handler.bytes(queued_url.to_string(), cached_bytes.clone());
+        assert_eq!(
+            received.try_recv().unwrap(),
+            (url.to_string(), cached_bytes)
+        );
     }
     assert!(requests.try_recv().is_err());
 }
@@ -56,10 +58,15 @@ fn uncached_resources_are_forwarded_without_delivering_bytes() {
     let url = Url::parse("https://example.com/style.css").unwrap();
     let (sender, received) = channel();
 
-    provider.fetch(0, Request::get(url.clone()), Box::new(CaptureHandler(sender)));
+    provider.fetch(
+        0,
+        Request::get(url.clone()),
+        Box::new(CaptureHandler(sender)),
+    );
 
-    let (requested_url, handler) = requests.try_recv().unwrap();
+    let (requested_url, handler, cached_bytes) = requests.try_recv().unwrap();
     assert_eq!(requested_url, url);
+    assert!(cached_bytes.is_none());
     assert!(received.try_recv().is_err());
     let bytes = Bytes::from_static(b"body {}");
     handler.bytes(url.to_string(), bytes.clone());

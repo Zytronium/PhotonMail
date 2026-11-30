@@ -5,10 +5,7 @@ use std::{
 };
 
 use blitz_traits::net::Bytes;
-use reqwest::{
-    Client,
-    redirect::Policy,
-};
+use reqwest::{Client, redirect::Policy};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::{Host, Url};
 
@@ -16,20 +13,32 @@ const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const MAX_OUTSTANDING_FETCHES: usize = 4;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Total attempts per resource (one retry) for transient failures.
+const MAX_ATTEMPTS: usize = 2;
+const RETRY_DELAY: Duration = Duration::from_millis(400);
 
 pub(crate) type FetchPermit = OwnedSemaphorePermit;
 
 static FETCH_LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
-pub(crate) fn try_acquire_fetch() -> Option<FetchPermit> {
+fn fetch_limiter() -> Arc<Semaphore> {
     FETCH_LIMITER
         .get_or_init(|| Arc::new(Semaphore::new(MAX_OUTSTANDING_FETCHES)))
         .clone()
-        .try_acquire_owned()
-        .ok()
 }
 
-pub(crate) async fn fetch(url: Url, permit: FetchPermit) -> Result<Bytes, String> {
+/// Waits for a free fetch slot. Documents such as marketing emails request dozens of
+/// images at once; they must queue behind the limit, not be dropped by it.
+pub(crate) async fn acquire_fetch() -> Option<FetchPermit> {
+    fetch_limiter().acquire_owned().await.ok()
+}
+
+#[cfg(test)]
+pub(crate) fn try_acquire_fetch() -> Option<FetchPermit> {
+    fetch_limiter().try_acquire_owned().ok()
+}
+
+pub(crate) async fn fetch(url: Url, permit: FetchPermit) -> Result<(Bytes, FetchPermit), String> {
     let (sender, receiver) = futures_channel::oneshot::channel();
     std::thread::Builder::new()
         .name("remote-content-fetch".to_string())
@@ -40,12 +49,32 @@ pub(crate) async fn fetch(url: Url, permit: FetchPermit) -> Result<Bytes, String
                 .map_err(|error| error.to_string())
                 .and_then(|runtime| {
                     runtime.block_on(async move {
-                        tokio::time::timeout(FETCH_TIMEOUT, fetch_with_redirects(url))
+                        let mut attempt = 1;
+                        loop {
+                            let result = tokio::time::timeout(
+                                FETCH_TIMEOUT,
+                                fetch_with_redirects(url.clone()),
+                            )
                             .await
-                            .map_err(|_| "Remote resource request timed out".to_string())?
+                            .map_err(|_| "Remote resource request timed out".to_string())
+                            .and_then(|result| result);
+                            match result {
+                                Err(error) if attempt < MAX_ATTEMPTS && is_retriable(&error) => {
+                                    tokio::time::sleep(RETRY_DELAY * attempt as u32).await;
+                                    attempt += 1;
+                                }
+                                result => break result,
+                            }
+                        }
                     })
                 });
-            drop(permit);
+            let result = match result {
+                Ok(bytes) => Ok((bytes, permit)),
+                Err(error) => {
+                    drop(permit);
+                    Err(error)
+                }
+            };
             let _ = sender.send(result);
         })
         .map_err(|error| error.to_string())?;
@@ -53,6 +82,20 @@ pub(crate) async fn fetch(url: Url, permit: FetchPermit) -> Result<Bytes, String
     receiver
         .await
         .map_err(|_| "Remote resource worker stopped unexpectedly".to_string())?
+}
+
+/// Network hiccups (DNS, connection resets, timeouts, 5xx, 429) are worth another try;
+/// policy rejections and client errors are not.
+fn is_retriable(error: &str) -> bool {
+    let permanent = error.starts_with("Remote resource URL")
+        || error.starts_with("Remote resource destination")
+        || error.starts_with("Remote resource exceeded")
+        || error.starts_with("Remote resource redirect")
+        || error.starts_with("HTTPS resource redirects")
+        || (error.starts_with("Remote resource returned 4")
+            && !error.contains("408")
+            && !error.contains("429"));
+    !permanent
 }
 
 async fn fetch_with_redirects(mut url: Url) -> Result<Bytes, String> {
@@ -95,11 +138,7 @@ async fn fetch_with_redirects(mut url: Url) -> Result<Bytes, String> {
             .unwrap_or_default();
         let mut body = Vec::with_capacity(capacity);
         let mut response = response;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| error.to_string())?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
             if !append_bounded_chunk(&mut body, &chunk, MAX_BODY_BYTES) {
                 return Err("Remote resource exceeded the body size limit".to_string());
             }
@@ -125,7 +164,10 @@ async fn resolve_public_addresses(url: &Url) -> Result<Vec<SocketAddr>, String> 
     let port = url
         .port_or_known_default()
         .ok_or_else(|| "Remote resource URL has no valid port".to_string())?;
-    let addresses = match url.host().ok_or_else(|| "Remote resource URL has no host".to_string())? {
+    let addresses = match url
+        .host()
+        .ok_or_else(|| "Remote resource URL has no host".to_string())?
+    {
         Host::Domain(domain) => {
             if is_blocked_hostname(domain) {
                 return Err("Remote resource destination is local".to_string());
@@ -158,9 +200,7 @@ fn build_client(url: &Url, addresses: &[SocketAddr]) -> Result<Client, String> {
 }
 
 fn redirect_target(current: &Url, location: &str) -> Result<Url, String> {
-    let target = current
-        .join(location)
-        .map_err(|error| error.to_string())?;
+    let target = current.join(location).map_err(|error| error.to_string())?;
     validate_url(&target)?;
     if current.scheme() == "https" && target.scheme() != "https" {
         return Err("HTTPS resource redirects cannot downgrade to HTTP".to_string());
@@ -202,8 +242,7 @@ fn is_public_ip(address: IpAddr) -> bool {
         IpAddr::V6(address) => {
             let segments = address.segments();
             (segments[0] & 0xe000) == 0x2000
-                && !(segments[0] == 0x2001
-                    && (segments[1] <= 0x01ff || segments[1] == 0x0db8))
+                && !(segments[0] == 0x2001 && (segments[1] <= 0x01ff || segments[1] == 0x0db8))
                 && segments[0] != 0x2002
         }
     }
@@ -226,11 +265,7 @@ mod tests {
 
     #[test]
     fn only_public_ip_ranges_are_allowed() {
-        for address in [
-            "8.8.8.8",
-            "1.1.1.1",
-            "2606:4700:4700::1111",
-        ] {
+        for address in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
             assert!(is_public_ip(address.parse().unwrap()), "{address}");
         }
         for address in [
@@ -251,7 +286,12 @@ mod tests {
 
     #[test]
     fn rejects_local_hostnames_and_https_downgrades() {
-        for hostname in ["localhost", "mail.local", "printer.internal", "router.home.arpa"] {
+        for hostname in [
+            "localhost",
+            "mail.local",
+            "printer.internal",
+            "router.home.arpa",
+        ] {
             assert!(is_blocked_hostname(hostname), "{hostname}");
         }
 
@@ -270,6 +310,45 @@ mod tests {
         assert!(append_bounded_chunk(&mut body, b"56", 6));
         assert!(!append_bounded_chunk(&mut body, b"7", 6));
         assert_eq!(body, b"123456");
+    }
+
+    #[test]
+    fn only_transient_failures_are_retried() {
+        assert!(is_retriable("Remote resource request timed out"));
+        assert!(is_retriable(
+            "Remote resource returned 503 Service Unavailable"
+        ));
+        assert!(is_retriable(
+            "Remote resource returned 429 Too Many Requests"
+        ));
+        assert!(is_retriable(
+            "error sending request for url (https://x/y.png)"
+        ));
+        assert!(!is_retriable("Remote resource returned 404 Not Found"));
+        assert!(!is_retriable("Remote resource destination is not public"));
+        assert!(!is_retriable(
+            "Remote resource exceeded the body size limit"
+        ));
+        assert!(!is_retriable(
+            "HTTPS resource redirects cannot downgrade to HTTP"
+        ));
+    }
+
+    #[test]
+    fn waiting_for_a_fetch_slot_queues_instead_of_failing() {
+        let _guard = FETCH_LIMITER_TEST_LOCK.lock().unwrap();
+        let permits = (0..MAX_OUTSTANDING_FETCHES)
+            .map(|_| try_acquire_fetch().expect("fetch permit should be available"))
+            .collect::<Vec<_>>();
+        let waiter =
+            std::thread::spawn(|| futures_lite::future::block_on(acquire_fetch()).is_some());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !waiter.is_finished(),
+            "waiter should be queued while the limit is reached"
+        );
+        drop(permits);
+        assert!(waiter.join().unwrap());
     }
 
     #[test]

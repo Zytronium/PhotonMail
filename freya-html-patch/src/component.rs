@@ -1,7 +1,4 @@
-use std::{
-    cell::RefCell,
-    rc::Rc,
-};
+use std::{cell::RefCell, rc::Rc};
 
 use freya_core::prelude::*;
 use futures_lite::StreamExt;
@@ -10,7 +7,7 @@ use crate::{
     cache::ResourceCache,
     element::Html,
     handle::HtmlHandle,
-    net::FetchRequest,
+    net::{FetchRequest, process_resource},
     state::BlitzState,
 };
 
@@ -47,7 +44,7 @@ impl HtmlViewer {
             fonts: Vec::new(),
             track: None,
         }
-            .expanded()
+        .expanded()
     }
 
     /// Track the element with this HTML `id`: its position is published through
@@ -87,6 +84,8 @@ impl Component for HtmlViewer {
             let (fetch_tx, mut fetch_rx) = futures_channel::mpsc::unbounded::<FetchRequest>();
             let (anchor_tx, mut anchor_rx) =
                 futures_channel::mpsc::unbounded::<Option<crate::handle::AnchorRect>>();
+            let (cursor_tx, mut cursor_rx) =
+                futures_channel::mpsc::unbounded::<Option<cursor_icon::CursorIcon>>();
 
             let state = Rc::new(RefCell::new(BlitzState::new(
                 wake_tx,
@@ -96,14 +95,23 @@ impl Component for HtmlViewer {
                 fonts,
                 track,
                 anchor_tx,
+                cursor_tx,
             )));
             handle.attach(state.clone());
 
             // Paint reports the tracked element's position; publish it from the component's
             // own runtime so subscribers re-render.
+            let mut update_anchor = handle.anchor_updater();
             spawn(async move {
                 while let Some(rect) = anchor_rx.next().await {
-                    handle.set_anchor_rect(rect);
+                    update_anchor(rect);
+                }
+            });
+
+            let mut update_cursor = handle.cursor_updater();
+            spawn(async move {
+                while let Some(cursor) = cursor_rx.next().await {
+                    update_cursor(cursor);
                 }
             });
 
@@ -114,16 +122,26 @@ impl Component for HtmlViewer {
             });
 
             spawn(async move {
-                while let Some((url, handler, permit)) = fetch_rx.next().await {
+                while let Some((url, handler, cached_bytes)) = fetch_rx.next().await {
                     let resource_cache = resource_cache.clone();
 
                     spawn(async move {
+                        // Queue behind the concurrency limit instead of dropping the request.
+                        let Some(permit) = crate::http::acquire_fetch().await else {
+                            return;
+                        };
+                        // An identical URL (e.g. a desktop/mobile image pair) may have been
+                        // fetched while this one waited.
+                        if let Some(bytes) = cached_bytes.or_else(|| resource_cache.read(&url)) {
+                            process_resource(url.to_string(), bytes, handler, permit);
+                            return;
+                        }
                         let fetched = crate::http::fetch(url.clone(), permit).await;
                         match fetched {
-                            Ok(bytes) => {
+                            Ok((bytes, permit)) => {
                                 let resolved_url = url.to_string();
                                 resource_cache.set(url, bytes.clone());
-                                handler.bytes(resolved_url, bytes);
+                                process_resource(resolved_url, bytes, handler, permit);
                             }
                             Err(err) => tracing::warn!("Failed to fetch resource {url}: {err}"),
                         }
@@ -131,9 +149,10 @@ impl Component for HtmlViewer {
                 }
             });
 
+            let mut navigate = handle.navigation_handler();
             spawn(async move {
                 while let Some(url) = nav_rx.next().await {
-                    handle.navigate(url);
+                    navigate(url);
                 }
             });
 

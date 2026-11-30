@@ -63,8 +63,14 @@ static RE_HAS_OVERFLOW: LazyLock<Regex> =
 static RE_IMG_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<img\b[^>]*>").unwrap());
 static RE_IMG_SOURCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)\bsrc="([^"]*)""#).unwrap());
-static RE_IMG_ALT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)\balt="([^"]*)""#).unwrap());
+static RE_INTERNAL_IMG_ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\s+data-photon-(?:remote-src|tracking)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?"#,
+    )
+    .unwrap()
+});
+static RE_IMG_ALT_ATTRIBUTE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\s+alt\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap());
 static RE_HTML_ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)(?:^|\s)([a-z_:][a-z0-9_:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
         .unwrap()
@@ -244,7 +250,7 @@ fn sanitize_html_with_policy_and_theme(
     theme: ThemeMode,
 ) -> HtmlAnalysis {
     let (mut result, remote_resources_blocked, tracking_pixels_blocked) =
-        sanitize_fragment(html, allow_remote, allow_tracking_pixels);
+        sanitize_fragment(html, allow_remote, allow_tracking_pixels, true);
 
     // Ammonia parses a fragment using the HTML5 parsing algorithm, so document
     // wrapper casing and doctype placement no longer affect style insertion.
@@ -283,7 +289,7 @@ fn sanitize_html_with_policy_and_theme(
 /// Sanitize HTML before including it in a forwarded message. Remote resources
 /// stay blocked so tracking URLs are not propagated to the recipient.
 pub(crate) fn sanitize_forwarded_html(html: &str) -> String {
-    sanitize_fragment(html, false, false).0
+    sanitize_fragment(html, false, false, false).0
 }
 
 /// Elements that are genuine table structure; their `display` must be left alone.
@@ -346,10 +352,16 @@ fn sanitize_fragment(
     html: &str,
     allow_remote: bool,
     allow_tracking_pixels: bool,
+    preserve_sources: bool,
 ) -> (String, usize, usize) {
+    let html_with_blocked_sources = if preserve_sources {
+        preserve_blocked_image_sources(html, allow_remote, allow_tracking_pixels)
+    } else {
+        html.to_owned()
+    };
     let mut stylesheets = String::new();
     let mut body_styles = String::new();
-    for body_tag in RE_BODY_TAG.captures_iter(html) {
+    for body_tag in RE_BODY_TAG.captures_iter(&html_with_blocked_sources) {
         for attribute in RE_HTML_ATTRIBUTE.captures_iter(&body_tag[1]) {
             if !attribute[1].eq_ignore_ascii_case("style") {
                 continue;
@@ -367,11 +379,14 @@ fn sanitize_fragment(
         }
     }
     let html_without_styles = RE_STYLE_BLOCK
-        .replace_all(html, |captures: &regex::Captures<'_>| {
-            stylesheets.push_str(&captures[1]);
-            stylesheets.push('\n');
-            ""
-        })
+        .replace_all(
+            &html_with_blocked_sources,
+            |captures: &regex::Captures<'_>| {
+                stylesheets.push_str(&captures[1]);
+                stylesheets.push('\n');
+                ""
+            },
+        )
         .into_owned();
     stylesheets.push_str(&body_styles);
     let blocked = Arc::new(AtomicUsize::new(0));
@@ -431,7 +446,7 @@ fn sanitize_fragment(
             let is_tracking_pixel = tag == "img"
                 && attribute == "src"
                 && normalized_web_resource_reference(value)
-                .is_some_and(|source| tracking_pixel_sources.contains(&source));
+                    .is_some_and(|source| tracking_pixel_sources.contains(&source));
             if is_tracking_pixel && !allow_tracking_pixels {
                 tracking_pixels_blocked_for_filter.fetch_add(1, Ordering::Relaxed);
             }
@@ -439,10 +454,10 @@ fn sanitize_fragment(
                 && is_web_resource_reference(value)
                 && !is_private_network_reference(value)
                 && (if is_tracking_pixel {
-                allow_tracking_pixels
-            } else {
-                allow_remote
-            });
+                    allow_tracking_pixels
+                } else {
+                    allow_remote
+                });
             if is_resource && !allowed_embedded_resource && !allowed_remote_resource {
                 blocked_for_filter.fetch_add(1, Ordering::Relaxed);
                 return None;
@@ -460,6 +475,90 @@ fn sanitize_fragment(
     let blocked = blocked.load(Ordering::Relaxed);
     let tracking_pixels_blocked = tracking_pixels_blocked.load(Ordering::Relaxed);
     (sanitized, blocked, tracking_pixels_blocked)
+}
+
+fn preserve_blocked_image_sources(
+    html: &str,
+    allow_remote: bool,
+    allow_tracking_pixels: bool,
+) -> String {
+    let tracking_sources = tracking_pixel_sources(html);
+    RE_IMG_TAG
+        .replace_all(html, |captures: &regex::Captures<'_>| {
+            let image = &captures[0];
+            let cleaned_image = RE_INTERNAL_IMG_ATTRIBUTE.replace_all(image, "");
+            let source = RE_HTML_ATTRIBUTE
+                .captures_iter(&cleaned_image)
+                .find(|attribute| attribute[1].eq_ignore_ascii_case("src"))
+                .and_then(|attribute| {
+                    attribute
+                        .get(2)
+                        .or_else(|| attribute.get(3))
+                        .or_else(|| attribute.get(4))
+                })
+                .map(|source| source.as_str());
+            let Some(source) = source else {
+                return cleaned_image.into_owned();
+            };
+            let Some(source) = normalized_web_resource_reference(source) else {
+                if is_web_resource_reference(source) {
+                    return RE_IMG_ALT_ATTRIBUTE
+                        .replace_all(&cleaned_image, "")
+                        .into_owned();
+                }
+                return cleaned_image.into_owned();
+            };
+            if is_private_network_reference(&source) {
+                return RE_IMG_ALT_ATTRIBUTE
+                    .replace_all(&cleaned_image, "")
+                    .into_owned();
+            }
+
+            let is_tracking_pixel = tracking_sources.contains(&source);
+            let allowed = if is_tracking_pixel {
+                allow_tracking_pixels
+            } else {
+                allow_remote
+            };
+            if allowed {
+                return cleaned_image.into_owned();
+            }
+
+            let image_without_alt = RE_IMG_ALT_ATTRIBUTE.replace_all(&cleaned_image, "");
+            let image = image_without_alt.as_ref();
+            let Some((before_close, _)) = image.rsplit_once('>') else {
+                return image.to_owned();
+            };
+            let self_closing = before_close.trim_end().ends_with('/');
+            let tag_body = if self_closing {
+                before_close
+                    .trim_end()
+                    .strip_suffix('/')
+                    .unwrap_or(before_close)
+            } else {
+                before_close
+            };
+            let tracking_attribute = if is_tracking_pixel {
+                " data-photon-tracking=\"true\""
+            } else {
+                ""
+            };
+            format!(
+                "{tag_body} data-photon-remote-src=\"{}\"{tracking_attribute}{}>",
+                escape_html_attribute(&source),
+                if self_closing { " /" } else { "" }
+            )
+        })
+        .into_owned()
+}
+
+fn escape_html_attribute(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\'', "&#39;")
 }
 
 fn tracking_pixel_sources(html: &str) -> HashSet<String> {
@@ -549,17 +648,13 @@ fn render_blocked_image_fallbacks(html: &str) -> String {
             let image = &captures[0];
             let has_source = RE_IMG_SOURCE
                 .captures(image)
-                .is_some_and(|source| !source[1].trim().is_empty());
+                .is_some_and(|source| !source[1].trim().is_empty())
+                || image.contains("data-photon-remote-src=");
             if has_source {
                 return image.to_owned();
             }
 
-            match RE_IMG_ALT.captures(image) {
-                Some(alt) if !alt[1].trim().is_empty() => {
-                    format!("<span>{}</span>", &alt[1])
-                }
-                _ => String::new(),
-            }
+            String::new()
         })
         .into_owned()
 }
@@ -769,8 +864,8 @@ fn is_safe_css_selector(selector: &str) -> bool {
     !selector.is_empty()
         && selector.len() <= 4096
         && !selector
-        .chars()
-        .any(|character| character.is_control() || matches!(character, '<' | '>' | '\\' | '@'))
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '<' | '>' | '\\' | '@'))
 }
 
 fn is_safe_media_rule(rule: &str) -> bool {
@@ -779,13 +874,13 @@ fn is_safe_media_rule(rule: &str) -> bool {
     };
     !condition.trim().is_empty()
         && condition.chars().all(|character| {
-        character.is_ascii_alphanumeric()
-            || character.is_ascii_whitespace()
-            || matches!(
+            character.is_ascii_alphanumeric()
+                || character.is_ascii_whitespace()
+                || matches!(
                     character,
                     '-' | '_' | ':' | '(' | ')' | '.' | ',' | '%' | '/'
                 )
-    })
+        })
 }
 
 fn sanitize_css_declarations(declarations: &str) -> String {
@@ -933,13 +1028,13 @@ fn is_private_network_reference(value: &str) -> bool {
                     || address.is_unspecified()
                     || address.is_multicast()
                     || address.to_ipv4_mapped().is_some_and(|mapped| {
-                    mapped.is_private()
-                        || mapped.is_loopback()
-                        || mapped.is_link_local()
-                        || mapped.is_unspecified()
-                        || mapped.is_broadcast()
-                        || mapped.is_multicast()
-                })
+                        mapped.is_private()
+                            || mapped.is_loopback()
+                            || mapped.is_link_local()
+                            || mapped.is_unspecified()
+                            || mapped.is_broadcast()
+                            || mapped.is_multicast()
+                    })
             }
         })
 }
@@ -978,25 +1073,10 @@ impl Component for SecureHtmlViewer {
 
         // Sanitize the HTML content
         let html_for_analysis = html.clone();
-        let remote_allowed_for_analysis = remote_content_allowed.clone();
-        let tracking_allowed_for_analysis = tracking_pixels_allowed.clone();
         let state_for_analysis = state;
         let analysis = use_memo(move || {
-            let settings = state_for_analysis.settings.read();
-            let allow_remote = !settings.block_remote_images || *remote_allowed_for_analysis.read();
-            let allow_tracking_pixels =
-                !settings.block_tracking_pixels || *tracking_allowed_for_analysis.read();
-            let theme = settings.theme;
-            if allow_remote || allow_tracking_pixels {
-                sanitize_html_with_policy_and_theme(
-                    &html_for_analysis,
-                    allow_remote,
-                    allow_tracking_pixels,
-                    theme,
-                )
-            } else {
-                sanitize_html_for_theme(&html_for_analysis, theme)
-            }
+            let theme = state_for_analysis.settings.read().theme;
+            sanitize_html_with_policy_and_theme(&html_for_analysis, false, false, theme)
         });
         let settings = state.settings.read();
         let allow_remote = !settings.block_remote_images || *remote_content_allowed.read();
@@ -1004,10 +1084,22 @@ impl Component for SecureHtmlViewer {
             !settings.block_tracking_pixels || *tracking_pixels_allowed.read();
         let sanitized_ref = analysis.read();
         let sanitized = sanitized_ref.sanitized.clone();
-        let remote_resources_blocked = sanitized_ref.remote_resources_blocked;
-        let tracking_pixels_blocked = sanitized_ref.tracking_pixels_blocked;
+        let tracking_pixels_blocked = if allow_tracking_pixels {
+            0
+        } else {
+            sanitized_ref.tracking_pixels_blocked
+        };
+        let remote_resources_blocked = if allow_remote {
+            tracking_pixels_blocked
+        } else if allow_tracking_pixels {
+            sanitized_ref
+                .remote_resources_blocked
+                .saturating_sub(sanitized_ref.tracking_pixels_blocked)
+        } else {
+            sanitized_ref.remote_resources_blocked
+        };
 
-        let has_warnings = remote_resources_blocked > 0;
+        let has_warnings = remote_resources_blocked > 0 || tracking_pixels_blocked > 0;
 
         // Initialize the HtmlHandle with the sanitized HTML.
         // When the email changes, the parent keys this component by the mail index,
@@ -1019,6 +1111,7 @@ impl Component for SecureHtmlViewer {
             rendered_html.set(sanitized.clone());
         }
         handle.set_navigation_interception(true);
+        handle.allow_remote_content(allow_remote, allow_tracking_pixels);
 
         // Watch for link clicks without navigating away from the email document.
         // Use create_sync so the first run is immediate and establishes reactive deps right away.
@@ -1054,12 +1147,6 @@ impl Component for SecureHtmlViewer {
             });
         });
 
-        // Forward mouse moves to Blitz so it updates hover state, then read
-        // the cursor from Blitz's document. Blitz correctly detects links via
-        // CSS cursor rules and is_link() checks, even for table-based layouts
-        // where elements_at() hit testing fails.
-        let cursor_icon = use_state(|| CursorIcon::Default);
-
         let mut viewer = HtmlViewer::new(handle).height(Size::flex(1.));
         if quote_toggle_idx.is_some() {
             // Report where the spacer is so the native button can be drawn over it
@@ -1071,20 +1158,13 @@ impl Component for SecureHtmlViewer {
             .width(Size::fill())
             .vertical()
             .content(Content::Flex)
-            .cursor(*cursor_icon.read())
+            .cursor(handle.cursor_icon())
             .on_mouse_move({
                 let h = handle;
-                let mut ci = cursor_icon.clone();
                 move |e: Event<MouseEventData>| {
                     let x = e.element_location.x as f32;
                     let y = e.element_location.y as f32;
-                    // Forward to Blitz so it updates hover state
                     h.mouse_move(x, y);
-                    // Read the cursor from Blitz's document
-                    let cursor = h.get_cursor().unwrap_or(CursorIcon::Default);
-                    if *ci.peek() != cursor {
-                        ci.set(cursor);
-                    }
                 }
             })
             .child(viewer);
@@ -1137,7 +1217,7 @@ impl Component for SecureHtmlViewer {
             } else {
                 pointer_x - tooltip_width - 30.
             }
-                .clamp(8., max_tooltip_x);
+            .clamp(8., max_tooltip_x);
             let tooltip_height = 48.;
             let max_tooltip_y = (root_size.height - tooltip_height - 8.).max(8.);
             let tooltip_y = if pointer_y + 10. + tooltip_height <= root_size.height - 8. {
@@ -1145,7 +1225,7 @@ impl Component for SecureHtmlViewer {
             } else {
                 pointer_y - tooltip_height - 8.
             }
-                .clamp(8., max_tooltip_y);
+            .clamp(8., max_tooltip_y);
             let mut privacy_info = rect()
                 .width(Size::px(24.))
                 .height(Size::px(24.))
@@ -1187,20 +1267,14 @@ impl Component for SecureHtmlViewer {
                 .cross_align(Alignment::Center);
 
             if !allow_remote {
-                let mut handle = handle;
                 let mut remote_content_allowed = remote_content_allowed.clone();
-                let html_with_remote =
-                    sanitize_html_with_policy(&html, true, allow_tracking_pixels).sanitized;
                 warning_actions = warning_actions.child(
                     rect()
                         .padding((3., 8., 3., 8.))
                         .corner_radius(4.)
                         .background(DARK.hover_strong)
                         .cursor(CursorIcon::Pointer)
-                        .on_press(move |_| {
-                            handle.replace_html(html_with_remote.clone());
-                            remote_content_allowed.set(true);
-                        })
+                        .on_press(move |_| remote_content_allowed.set(true))
                         .child(
                             label()
                                 .text("Load remote content")
@@ -1209,21 +1283,15 @@ impl Component for SecureHtmlViewer {
                         ),
                 );
             }
-            if tracking_pixels_blocked > 0 {
-                let mut handle = handle;
+            if !allow_tracking_pixels && tracking_pixels_blocked > 0 {
                 let mut tracking_pixels_allowed = tracking_pixels_allowed.clone();
-                let html_with_tracking_pixels =
-                    sanitize_html_with_policy(&html, allow_remote, true).sanitized;
                 warning_actions = warning_actions.child(
                     rect()
                         .padding((3., 8., 3., 8.))
                         .corner_radius(4.)
                         .background(DARK.hover_strong)
                         .cursor(CursorIcon::Pointer)
-                        .on_press(move |_| {
-                            handle.replace_html(html_with_tracking_pixels.clone());
-                            tracking_pixels_allowed.set(true);
-                        })
+                        .on_press(move |_| tracking_pixels_allowed.set(true))
                         .child(
                             label()
                                 .text("Show tracking pixels")
@@ -1445,12 +1513,12 @@ mod tests {
     #[test]
     fn html5_sanitization_removes_obfuscated_active_markup_without_rewriting_text() {
         let html = concat!(
-        "<p>javascript: is mentioned as plain text.</p>",
-        "<SCRIPT>script text should be removed</SCRIPT >",
-        "<script>unclosed script text should also be removed",
-        "<img/onerror=alert(1) src='x'>",
-        "<img src=x onerror=alert(2)>",
-        "<a href='javascript:alert(3)'>unsafe link</a>",
+            "<p>javascript: is mentioned as plain text.</p>",
+            "<SCRIPT>script text should be removed</SCRIPT >",
+            "<script>unclosed script text should also be removed",
+            "<img/onerror=alert(1) src='x'>",
+            "<img src=x onerror=alert(2)>",
+            "<a href='javascript:alert(3)'>unsafe link</a>",
         );
 
         let sanitized = sanitize_html(html).sanitized.to_ascii_lowercase();
@@ -1464,9 +1532,9 @@ mod tests {
     #[test]
     fn remote_images_are_blocked_by_default_but_tracking_pixels_require_separate_opt_in() {
         let html = concat!(
-        "<img src='https://tracker.example/pixel' width='1' alt='open tracker' data-id='abc' height='1'>",
-        "<img src='https://example.test/collections/banner.png' width='500' height='120'>",
-        "<img src='https://spacer.example/spacer.gif' width='1' height='20'>",
+            "<img src='https://tracker.example/pixel' width='1' alt='open tracker' data-id='abc' height='1'>",
+            "<img src='https://example.test/collections/banner.png' width='500' height='120'>",
+            "<img src='https://spacer.example/spacer.gif' width='1' height='20'>",
         );
 
         let blocked = sanitize_html(html);
@@ -1476,11 +1544,24 @@ mod tests {
 
         assert_eq!(blocked.remote_resources_blocked, 3);
         assert_eq!(blocked.tracking_pixels_blocked, 1);
-        assert!(!blocked.sanitized.contains("https://tracker.example"));
-        assert!(!blocked.sanitized.contains("https://example.test"));
+        assert!(
+            blocked
+                .sanitized
+                .contains("data-photon-remote-src=\"https://tracker.example/pixel\"")
+        );
+        assert!(blocked.sanitized.contains("data-photon-tracking=\"true\""));
+        assert!(
+            blocked
+                .sanitized
+                .contains("data-photon-remote-src=\"https://example.test/collections/banner.png\"")
+        );
         assert_eq!(allowed.remote_resources_blocked, 1);
         assert_eq!(allowed.tracking_pixels_blocked, 1);
-        assert!(!allowed.sanitized.contains("https://tracker.example/pixel"));
+        assert!(
+            allowed
+                .sanitized
+                .contains("data-photon-remote-src=\"https://tracker.example/pixel\"")
+        );
         assert!(
             allowed
                 .sanitized
@@ -1501,7 +1582,7 @@ mod tests {
         assert!(
             !trackers_only
                 .sanitized
-                .contains("https://example.test/collections/banner.png")
+                .contains(" src=\"https://example.test/collections/banner.png\"")
         );
         assert_eq!(all_allowed.remote_resources_blocked, 0);
         assert_eq!(all_allowed.tracking_pixels_blocked, 0);
@@ -1514,25 +1595,53 @@ mod tests {
 
     #[test]
     fn hidden_remote_images_are_kept_blocked_with_remote_content_opted_in() {
-        let html = "<img src='https://tracker.example/open?id=123' style='display:none' width='300' height='20'>";
+        let html = "<img src='https://tracker.example/open?id=123' alt='hidden tracker' style='display:none' width='300' height='20'>";
 
         let allowed = sanitize_html_with_policy(html, true, false);
 
         assert_eq!(allowed.remote_resources_blocked, 1);
         assert_eq!(allowed.tracking_pixels_blocked, 1);
-        assert!(!allowed.sanitized.contains("https://tracker.example/open"));
+        assert!(
+            allowed
+                .sanitized
+                .contains("data-photon-remote-src=\"https://tracker.example/open?id=123\"")
+        );
+        assert!(!allowed.sanitized.contains("hidden tracker"));
     }
 
     #[test]
-    fn blocked_remote_images_keep_their_alt_text_visible() {
+    fn blocked_remote_images_do_not_expose_their_alt_text() {
         let analysis = sanitize_html(
             "<img src='https://cdn.example.test/logo.png' alt='LinkedIn' width='80' height='24'>",
         );
 
         assert_eq!(analysis.remote_resources_blocked, 1);
-        assert!(!analysis.sanitized.contains("cdn.example.test"));
-        assert!(analysis.sanitized.contains("<span>LinkedIn</span>"));
-        assert!(!analysis.sanitized.contains("<img"));
+        assert!(
+            analysis
+                .sanitized
+                .contains("data-photon-remote-src=\"https://cdn.example.test/logo.png\"")
+        );
+        assert!(!analysis.sanitized.contains("LinkedIn"));
+        assert!(analysis.sanitized.contains("<img"));
+    }
+
+    #[test]
+    fn blocked_remote_image_sources_are_preserved_for_later_opt_in() {
+        let analysis = sanitize_html(
+            "<img src='https://cdn.example.test/logo.png' alt='LinkedIn' width='80' height='24'>",
+        );
+
+        assert!(
+            analysis
+                .sanitized
+                .contains("data-photon-remote-src=\"https://cdn.example.test/logo.png\"")
+        );
+        assert!(
+            !analysis
+                .sanitized
+                .contains(" src=\"https://cdn.example.test/logo.png\"")
+        );
+        assert!(!analysis.sanitized.contains("LinkedIn"));
     }
 
     #[test]
@@ -1549,12 +1658,12 @@ mod tests {
     #[test]
     fn safe_email_stylesheets_are_kept_without_enabling_css_resources() {
         let html = concat!(
-        "<style>",
-        "body { width: 720px; max-width: 720px; margin: 0 auto; }",
-        ".message { width: 720px; color: #333; background-image: url(https://tracker.example/bg); }",
-        "@import url(https://tracker.example/import.css);",
-        "@media screen and (max-width: 600px) { .message { max-width: 100%; } }",
-        "</style><div class='message'>Message</div>"
+            "<style>",
+            "body { width: 720px; max-width: 720px; margin: 0 auto; }",
+            ".message { width: 720px; color: #333; background-image: url(https://tracker.example/bg); }",
+            "@import url(https://tracker.example/import.css);",
+            "@media screen and (max-width: 600px) { .message { max-width: 100%; } }",
+            "</style><div class='message'>Message</div>"
         );
 
         let sanitized = sanitize_html(html).sanitized;
@@ -1602,7 +1711,7 @@ mod tests {
             "<style>html{color-scheme:dark}.copy{color:#fff}</style><p class=\"copy\">Text</p>",
             ThemeMode::Light,
         )
-            .sanitized;
+        .sanitized;
 
         assert!(
             sanitized.contains("html,body{color:#20222b!important}"),
@@ -1614,10 +1723,10 @@ mod tests {
     #[test]
     fn white_background_emails_keep_their_authored_background_and_text_colors() {
         let sanitized = sanitize_html(concat!(
-        "<style>body{background-color:#fff}.copy{color:#222}</style>",
-        "<body><p class=\"copy\">Message text</p></body>",
+            "<style>body{background-color:#fff}.copy{color:#222}</style>",
+            "<body><p class=\"copy\">Message text</p></body>",
         ))
-            .sanitized;
+        .sanitized;
 
         assert!(sanitized.contains("background-color:#fff"), "{sanitized}");
         assert!(sanitized.contains("color:#222"), "{sanitized}");
@@ -1628,16 +1737,16 @@ mod tests {
     #[test]
     fn common_inline_email_background_styles_survive_sanitization() {
         let sanitized = sanitize_html(concat!(
-        "<body style=\"margin:0;padding:0;font-family:'Helvetica Neue',Arial,sans-serif; ",
-        "background:linear-gradient(to bottom,#020617,#000000);color:#ededed\">",
-        "<table style=\"background:linear-gradient(to bottom, rgba(30, 58, 138, 0.8), ",
-        "rgba(15, 23, 42, 0.9)); border-radius:12px;overflow:hidden; ",
-        "box-shadow:0 10px 40px rgba(0, 0, 0, 0.5)\">",
-        "<a style=\"display:inline-block;padding:16px 48px;background:#2563eb;color:#fff; ",
-        "text-decoration:none;border-radius:8px;box-shadow:0 4px 14px rgba(37,99,235,.4); ",
-        "transition:background .2s\">Confirm</a></table></body>",
+            "<body style=\"margin:0;padding:0;font-family:'Helvetica Neue',Arial,sans-serif; ",
+            "background:linear-gradient(to bottom,#020617,#000000);color:#ededed\">",
+            "<table style=\"background:linear-gradient(to bottom, rgba(30, 58, 138, 0.8), ",
+            "rgba(15, 23, 42, 0.9)); border-radius:12px;overflow:hidden; ",
+            "box-shadow:0 10px 40px rgba(0, 0, 0, 0.5)\">",
+            "<a style=\"display:inline-block;padding:16px 48px;background:#2563eb;color:#fff; ",
+            "text-decoration:none;border-radius:8px;box-shadow:0 4px 14px rgba(37,99,235,.4); ",
+            "transition:background .2s\">Confirm</a></table></body>",
         ))
-            .sanitized;
+        .sanitized;
 
         assert!(sanitized.contains("body{margin:0;padding:0"), "{sanitized}");
         assert!(
@@ -1658,12 +1767,12 @@ mod tests {
     #[test]
     fn remote_css_and_non_web_link_schemes_are_removed() {
         let html = concat!(
-        "<style>@import url('https://tracker.example/style.css');</style>",
-        "<p style=\"background:URL(https://tracker.example/bg.png);color:#333\">text</p>",
-        "<a href='file:///etc/passwd'>file</a>",
-        "<a href='/relative/path'>relative</a>",
-        "<a href='cid:embedded@example.test'>cid</a>",
-        "<a href='mailto:someone@example.test'>mail</a>",
+            "<style>@import url('https://tracker.example/style.css');</style>",
+            "<p style=\"background:URL(https://tracker.example/bg.png);color:#333\">text</p>",
+            "<a href='file:///etc/passwd'>file</a>",
+            "<a href='/relative/path'>relative</a>",
+            "<a href='cid:embedded@example.test'>cid</a>",
+            "<a href='mailto:someone@example.test'>mail</a>",
         );
 
         let sanitized = sanitize_html(html).sanitized;
@@ -1679,19 +1788,20 @@ mod tests {
     #[test]
     fn explicitly_allowed_remote_content_still_cannot_reach_local_network_hosts() {
         let html = concat!(
-        "<img src='http://127.0.0.1/private'>",
-        "<img src='http://192.168.1.1/admin'>",
-        "<img src='http://[::1]/private'>",
-        "<img src='http://printer.local./status'>",
-        "<img src='HTTPS://127.0.0.1./private'>",
-        "<img srcset='https://cdn.example.com/image.png 1x, http://127.0.0.1/pixel 2x'>",
-        "<img src='https://cdn.example.com/image.png'>",
+            "<img src='http://127.0.0.1/private' alt='private server'>",
+            "<img src='http://192.168.1.1/admin'>",
+            "<img src='http://[::1]/private'>",
+            "<img src='http://printer.local./status'>",
+            "<img src='HTTPS://127.0.0.1./private'>",
+            "<img srcset='https://cdn.example.com/image.png 1x, http://127.0.0.1/pixel 2x'>",
+            "<img src='https://cdn.example.com/image.png'>",
         );
 
         let allowed = sanitize_html_with_policy(html, true, false);
 
         assert_eq!(allowed.remote_resources_blocked, 5);
         assert!(!allowed.sanitized.contains("127.0.0.1"));
+        assert!(!allowed.sanitized.contains("private server"));
         assert!(!allowed.sanitized.contains("192.168.1.1"));
         assert!(!allowed.sanitized.contains("[::1]"));
         assert!(!allowed.sanitized.contains("printer.local"));
@@ -1759,7 +1869,7 @@ mod tests {
              <table><tr><td style='display:table-cell;width:100%'>Cell</td></tr></table>\
              <div style='display:table-row'>Row</div>",
         )
-            .sanitized;
+        .sanitized;
 
         assert!(sanitized.contains("display:flex"));
         assert!(sanitized.contains("display:block"));
@@ -1776,7 +1886,7 @@ mod tests {
              <div style='margin:0 auto;max-width:600px;overflow:visible'>b</div>\
              <div style='max-width:100%'>c</div>",
         )
-            .sanitized;
+        .sanitized;
 
         assert!(sanitized.contains("max-width:600px;overflow:hidden"));
         assert!(sanitized.contains("overflow:visible"));

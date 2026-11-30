@@ -1,110 +1,75 @@
 use std::{
     str::FromStr,
     sync::{
-        Arc,
-        atomic::{
-            AtomicBool,
-            Ordering,
-        },
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Sender},
     },
+    thread,
     time::Instant,
 };
 
 use atomic_refcell::AtomicRefCell;
 use blitz_dom::{
-    Document,
-    DocumentConfig,
+    Document, DocumentConfig, DocumentMutator, LocalName, Namespace, QualName, StyleThreading,
+    local_name,
 };
 use blitz_html::HtmlDocument;
 use blitz_paint::paint_scene;
 use blitz_traits::{
     events::{
-        BlitzKeyEvent,
-        BlitzPointerEvent,
-        BlitzPointerId,
-        BlitzWheelDelta,
-        BlitzWheelEvent,
-        KeyState,
-        MouseEventButton,
-        MouseEventButtons,
-        Point,
-        PointerCoords,
-        PointerDetails,
+        BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent,
+        KeyState, MouseEventButton, MouseEventButtons, Point, PointerCoords, PointerDetails,
         UiEvent,
     },
     navigation::NavigationProvider,
     net::NetProvider,
-    shell::{
-        ColorScheme,
-        ShellProvider,
-        Viewport,
-    },
+    shell::{ColorScheme, ShellProvider, Viewport},
 };
 use freya_core::prelude::{
-    Bytes,
-    Code as FreyaCode,
-    Force,
-    Key as FreyaKey,
-    Modifiers as FreyaModifiers,
-    MouseButton as FreyaMouseButton,
-    TouchEventData,
-    TouchPhase,
+    Bytes, Code as FreyaCode, Force, Key as FreyaKey, Modifiers as FreyaModifiers,
+    MouseButton as FreyaMouseButton, TouchEventData, TouchPhase,
 };
-use freya_engine::prelude::{
-    Canvas,
-    Matrix,
-    Picture,
-    PictureRecorder,
-    Rect,
-};
+use freya_engine::prelude::{Canvas, Matrix, Picture, PictureRecorder, Rect};
 use futures_channel::mpsc::UnboundedSender;
 use keyboard_types::{
-    Code as BlitzCode,
-    Key as BlitzKey,
-    Location as BlitzLocation,
-    Modifiers as BlitzModifiers,
+    Code as BlitzCode, Key as BlitzKey, Location as BlitzLocation, Modifiers as BlitzModifiers,
 };
 use smol_str::SmolStr;
 
 use crate::{
-    anyrender::{
-        SkiaSceneCache,
-        SkiaScenePainter,
-    },
+    anyrender::{SkiaSceneCache, SkiaScenePainter},
     cache::ResourceCache,
     fonts::font_context,
-    handle::{
-        AnchorRect,
-        ElementHit,
-    },
-    net::{
-        FetchRequest,
-        FreyaNavigationProvider,
-        FreyaShellProvider,
-        HttpNetProvider,
-    },
+    handle::{AnchorRect, ElementHit},
+    net::{FetchRequest, FreyaNavigationProvider, FreyaShellProvider, HttpNetProvider},
 };
 
-/// Owns a parsed Blitz document and paints it directly into Freya's Skia canvas.
+type WorkerTask = Box<dyn FnOnce(&mut BlitzDocumentState) + Send>;
+
+enum WorkerCommand {
+    Task(WorkerTask),
+    Paint {
+        width: u32,
+        height: u32,
+        scale: f32,
+    },
+    ElementsAt {
+        x: f32,
+        y: f32,
+        response: Sender<Vec<ElementHit>>,
+    },
+}
+
+/// A non-blocking UI handle for a document rendered on its own thread.
 pub(crate) struct BlitzState {
-    document: Option<HtmlDocument>,
-    font_context: blitz_dom::FontContext,
-    net_provider: Arc<dyn NetProvider>,
-    shell_provider: Arc<dyn ShellProvider>,
-    navigation_provider: Arc<dyn NavigationProvider>,
-    cache: SkiaSceneCache,
-    /// Draw commands replayed on unchanged frames.
-    picture: Option<Picture>,
-    paint_key: Option<(u32, u32, u32)>,
-    /// Set when the document changes visually.
+    commands: Sender<WorkerCommand>,
+    picture: Arc<Mutex<Option<Picture>>>,
+    cursor: Arc<Mutex<Option<cursor_icon::CursorIcon>>>,
+    cursor_updates: UnboundedSender<Option<cursor_icon::CursorIcon>>,
     redraw: Arc<AtomicBool>,
-    buttons: MouseEventButtons,
-    active_pointers: Arc<AtomicRefCell<Vec<BlitzPointerEvent>>>,
-    created: Instant,
-    /// `id` of the element whose position is reported through `anchor_tx`.
-    anchor_id: Option<String>,
-    anchor_tx: UnboundedSender<Option<AnchorRect>>,
-    last_anchor: Option<AnchorRect>,
+    wake: UnboundedSender<()>,
+    paint_key: Option<(u32, u32, u32)>,
 }
 
 impl BlitzState {
@@ -116,11 +81,247 @@ impl BlitzState {
         fonts: Vec<Bytes>,
         anchor_id: Option<String>,
         anchor_tx: UnboundedSender<Option<AnchorRect>>,
+        cursor_updates: UnboundedSender<Option<cursor_icon::CursorIcon>>,
     ) -> Self {
+        let font_context = font_context(&fonts);
+        let (command_tx, command_rx) = mpsc::channel();
+        let picture = Arc::new(Mutex::new(None));
+        let cursor = Arc::new(Mutex::new(None));
         let redraw = Arc::new(AtomicBool::new(true));
+        let worker_picture = picture.clone();
+        let worker_redraw = redraw.clone();
+        let worker_wake = wake.clone();
+
+        if let Err(error) = thread::Builder::new()
+            .name("html-document-renderer".to_string())
+            .spawn(move || {
+                let mut document = BlitzDocumentState::new(
+                    worker_wake.clone(),
+                    navigate,
+                    fetch,
+                    resource_cache,
+                    font_context,
+                    anchor_id,
+                    anchor_tx,
+                    worker_redraw,
+                );
+
+                while let Ok(command) = command_rx.recv() {
+                    match command {
+                        WorkerCommand::Task(task) => task(&mut document),
+                        WorkerCommand::Paint {
+                            width,
+                            height,
+                            scale,
+                        } => {
+                            if let Some(picture) = document.render(width, height, scale) {
+                                *worker_picture.lock().unwrap() = Some(picture);
+                            }
+                            let _ = worker_wake.unbounded_send(());
+                        }
+                        WorkerCommand::ElementsAt { x, y, response } => {
+                            let _ = response.send(document.elements_at(x, y));
+                        }
+                    }
+                }
+            })
+        {
+            tracing::error!("Failed to start HTML document renderer: {error}");
+        }
+
+        Self {
+            commands: command_tx,
+            picture,
+            cursor,
+            cursor_updates,
+            redraw,
+            wake,
+            paint_key: None,
+        }
+    }
+
+    pub fn load(&mut self, html: &str, base_url: Option<String>) {
+        *self.picture.lock().unwrap() = None;
+        self.paint_key = None;
+        self.redraw.store(true, Ordering::Relaxed);
+        let _ = self.wake.unbounded_send(());
+        let html = html.to_owned();
+        self.send(move |state| state.load(&html, base_url));
+    }
+
+    pub fn allow_remote_content(&mut self, allow_remote_images: bool, allow_tracking_pixels: bool) {
+        self.send(move |state| {
+            state.allow_remote_content(allow_remote_images, allow_tracking_pixels)
+        });
+    }
+
+    pub fn paint(&mut self, canvas: &Canvas, x: f32, y: f32, width: u32, height: u32, scale: f32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+
+        let key = (width, height, scale.to_bits());
+        if self.redraw.swap(false, Ordering::Relaxed)
+            || self.paint_key != Some(key)
+            || self.picture.lock().unwrap().is_none()
+        {
+            self.paint_key = Some(key);
+            let _ = self.commands.send(WorkerCommand::Paint {
+                width,
+                height,
+                scale,
+            });
+        }
+
+        if let Some(picture) = self.picture.lock().unwrap().as_ref() {
+            canvas.draw_picture(picture, Some(&Matrix::translate((x, y))), None);
+        }
+    }
+
+    pub fn mouse_move(&mut self, x: f32, y: f32) {
+        let cursor = self.cursor.clone();
+        let cursor_updates = self.cursor_updates.clone();
+        self.send(move |state| {
+            state.mouse_move(x, y);
+            let current = state.get_cursor();
+            *cursor.lock().unwrap() = current;
+            let _ = cursor_updates.unbounded_send(current);
+        });
+    }
+
+    pub fn mouse_button(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: Option<FreyaMouseButton>,
+        pressed: bool,
+    ) {
+        self.send(move |state| state.mouse_button(x, y, button, pressed));
+    }
+
+    pub fn touch(&mut self, data: &TouchEventData, phase: TouchPhase) {
+        let input = TouchInput {
+            id: BlitzPointerId::Finger(data.finger_id),
+            x: data.element_location.x as f32,
+            y: data.element_location.y as f32,
+            screen_x: data.global_location.x as f32,
+            screen_y: data.global_location.y as f32,
+            pressure: match data.force {
+                Some(Force::Normalized(force)) => force,
+                Some(Force::Calibrated {
+                    force,
+                    max_possible_force,
+                    ..
+                }) if max_possible_force > 0.0 => force / max_possible_force,
+                _ => 0.5,
+            }
+            .clamp(0.0, 1.0),
+        };
+        self.send(move |state| state.touch(input, phase));
+    }
+
+    pub fn wheel(&mut self, x: f32, y: f32, delta_x: f64, delta_y: f64) {
+        self.send(move |state| state.wheel(x, y, delta_x, delta_y));
+    }
+
+    pub fn key(
+        &mut self,
+        key: &FreyaKey,
+        code: &FreyaCode,
+        modifiers: FreyaModifiers,
+        pressed: bool,
+    ) {
+        let event = BlitzKeyEvent {
+            key: convert_key(key),
+            code: convert_code(code),
+            modifiers: convert_modifiers(modifiers),
+            location: BlitzLocation::Standard,
+            is_auto_repeating: false,
+            is_composing: false,
+            state: if pressed {
+                KeyState::Pressed
+            } else {
+                KeyState::Released
+            },
+            text: key_text(key),
+        };
+        self.send(move |state| {
+            state.dispatch(if pressed {
+                UiEvent::KeyDown(event)
+            } else {
+                UiEvent::KeyUp(event)
+            });
+            state.shell_provider.request_redraw();
+        });
+    }
+
+    pub fn elements_at(&self, x: f32, y: f32) -> Vec<ElementHit> {
+        let (response, result) = mpsc::channel();
+        if self
+            .commands
+            .send(WorkerCommand::ElementsAt { x, y, response })
+            .is_ok()
+        {
+            result.recv().unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn get_cursor(&self) -> Option<cursor_icon::CursorIcon> {
+        *self.cursor.lock().unwrap()
+    }
+
+    fn send(&self, task: impl FnOnce(&mut BlitzDocumentState) + Send + 'static) {
+        let _ = self.commands.send(WorkerCommand::Task(Box::new(task)));
+    }
+}
+
+struct TouchInput {
+    id: BlitzPointerId,
+    x: f32,
+    y: f32,
+    screen_x: f32,
+    screen_y: f32,
+    pressure: f64,
+}
+
+/// Owns a parsed Blitz document and paints it on its dedicated renderer thread.
+struct BlitzDocumentState {
+    document: Option<HtmlDocument>,
+    font_context: blitz_dom::FontContext,
+    net_provider: Arc<dyn NetProvider>,
+    shell_provider: Arc<dyn ShellProvider>,
+    navigation_provider: Arc<dyn NavigationProvider>,
+    cache: SkiaSceneCache,
+    /// Draw commands replayed on unchanged frames.
+    picture: Option<Picture>,
+    paint_key: Option<(u32, u32, u32)>,
+    buttons: MouseEventButtons,
+    active_pointers: Arc<AtomicRefCell<Vec<BlitzPointerEvent>>>,
+    created: Instant,
+    /// `id` of the element whose position is reported through `anchor_tx`.
+    anchor_id: Option<String>,
+    anchor_tx: UnboundedSender<Option<AnchorRect>>,
+    last_anchor: Option<AnchorRect>,
+    allow_remote_images: bool,
+    allow_tracking_pixels: bool,
+}
+
+impl BlitzDocumentState {
+    pub fn new(
+        wake: UnboundedSender<()>,
+        navigate: UnboundedSender<String>,
+        fetch: UnboundedSender<FetchRequest>,
+        resource_cache: ResourceCache,
+        font_context: blitz_dom::FontContext,
+        anchor_id: Option<String>,
+        anchor_tx: UnboundedSender<Option<AnchorRect>>,
+        redraw: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             document: None,
-            font_context: font_context(&fonts),
+            font_context,
             net_provider: Arc::new(HttpNetProvider {
                 fetch,
                 cache: resource_cache,
@@ -133,13 +334,14 @@ impl BlitzState {
             cache: SkiaSceneCache::new(),
             picture: None,
             paint_key: None,
-            redraw,
             buttons: MouseEventButtons::empty(),
             active_pointers: Arc::new(AtomicRefCell::new(Vec::new())),
             created: Instant::now(),
             anchor_id,
             anchor_tx,
             last_anchor: None,
+            allow_remote_images: false,
+            allow_tracking_pixels: false,
         }
     }
 
@@ -150,78 +352,140 @@ impl BlitzState {
             shell_provider: Some(self.shell_provider.clone()),
             navigation_provider: Some(self.navigation_provider.clone()),
             font_ctx: Some(self.font_context.clone()),
+            style_threading: StyleThreading::Parallel,
             ..Default::default()
         };
         self.document = Some(HtmlDocument::from_html(html, config));
+        self.apply_remote_content_policy();
         self.active_pointers.borrow_mut().clear();
         self.paint_key = None;
         self.last_anchor = None;
         self.shell_provider.request_redraw();
     }
 
-    /// Paint the document into `canvas`, `x`/`y` and `width`/`height` are physical pixels.
-    pub fn paint(&mut self, canvas: &Canvas, x: f32, y: f32, width: u32, height: u32, scale: f32) {
+    pub fn allow_remote_content(&mut self, allow_remote_images: bool, allow_tracking_pixels: bool) {
+        if self.allow_remote_images == allow_remote_images
+            && self.allow_tracking_pixels == allow_tracking_pixels
+        {
+            return;
+        }
+        self.allow_remote_images = allow_remote_images;
+        self.allow_tracking_pixels = allow_tracking_pixels;
+        self.apply_remote_content_policy();
+    }
+
+    fn apply_remote_content_policy(&mut self) {
+        if !self.allow_remote_images && !self.allow_tracking_pixels {
+            return;
+        }
         let Some(document) = self.document.as_mut() else {
             return;
         };
-        if width == 0 || height == 0 {
+        let no_namespace = Namespace::from("");
+        let remote_src_name = QualName::new(
+            None,
+            no_namespace.clone(),
+            LocalName::from("data-photon-remote-src"),
+        );
+        let tracking_name = QualName::new(
+            None,
+            no_namespace.clone(),
+            LocalName::from("data-photon-tracking"),
+        );
+        let src_name = QualName::new(None, no_namespace, local_name!("src"));
+        let updates = document
+            .tree()
+            .iter()
+            .filter_map(|(node_id, node)| {
+                let element = node.data.downcast_element()?;
+                if element.name.local != local_name!("img") {
+                    return None;
+                }
+                let source = element
+                    .attrs
+                    .iter()
+                    .find(|attribute| attribute.name == remote_src_name)?
+                    .value
+                    .clone();
+                let is_tracking_pixel = element
+                    .attrs
+                    .iter()
+                    .any(|attribute| attribute.name == tracking_name && attribute.value == "true");
+                ((is_tracking_pixel && self.allow_tracking_pixels)
+                    || (!is_tracking_pixel && self.allow_remote_images))
+                    .then_some((node_id, source, is_tracking_pixel))
+            })
+            .collect::<Vec<_>>();
+        if updates.is_empty() {
             return;
+        }
+
+        let mut inner = document.inner_mut();
+        let mut mutator = DocumentMutator::new(&mut inner);
+        for (node_id, source, is_tracking_pixel) in updates {
+            mutator.set_attribute(node_id, src_name.clone(), &source);
+            mutator.clear_attribute(node_id, remote_src_name.clone());
+            if is_tracking_pixel {
+                mutator.clear_attribute(node_id, tracking_name.clone());
+            }
+        }
+    }
+
+    /// Resolve and record a document frame on the renderer thread.
+    pub fn render(&mut self, width: u32, height: u32, scale: f32) -> Option<Picture> {
+        let Some(document) = self.document.as_mut() else {
+            return None;
+        };
+        if width == 0 || height == 0 {
+            return None;
         }
 
         let key = (width, height, scale.to_bits());
 
-        if self.redraw.swap(false, Ordering::Relaxed)
-            || self.picture.is_none()
-            || self.paint_key != Some(key)
+        if self.paint_key != Some(key) {
+            document.set_viewport(Viewport::new(width, height, scale, ColorScheme::Light));
+        }
+        document.resolve(self.created.elapsed().as_secs_f64());
+
+        // Report where the tracked element is (relative to this view, scroll applied),
+        // or None when it is missing or entirely scrolled out of view.
+        if let Some(id) = self.anchor_id.as_deref() {
+            let view_height = height as f32 / scale;
+            let rect = document.get_element_by_id(id).and_then(|node_id| {
+                let node = document.get_node(node_id)?;
+                let position = node.absolute_position(0.0, 0.0);
+                let size = node.final_layout().size;
+                let scroll = document.viewport_scroll();
+                let rect = AnchorRect {
+                    x: position.x,
+                    y: position.y - scroll.y as f32,
+                    width: size.width,
+                    height: size.height,
+                };
+                (rect.y + rect.height > 0.0 && rect.y < view_height).then_some(rect)
+            });
+            if rect != self.last_anchor {
+                self.last_anchor = rect;
+                let _ = self.anchor_tx.unbounded_send(rect);
+            }
+        }
+
+        if document.is_animating() {
+            self.shell_provider.request_redraw();
+        }
+
+        let bounds = Rect::new(0.0, 0.0, width as f32, height as f32);
+        let mut recorder = PictureRecorder::new();
         {
-            if self.paint_key != Some(key) {
-                document.set_viewport(Viewport::new(width, height, scale, ColorScheme::Light));
-            }
-            document.resolve(self.created.elapsed().as_secs_f64());
-
-            // Report where the tracked element is (relative to this view, scroll applied),
-            // or None when it is missing or entirely scrolled out of view.
-            if let Some(id) = self.anchor_id.as_deref() {
-                let view_height = height as f32 / scale;
-                let rect = document.get_element_by_id(id).and_then(|node_id| {
-                    let node = document.get_node(node_id)?;
-                    let position = node.absolute_position(0.0, 0.0);
-                    let size = node.final_layout().size;
-                    let scroll = document.viewport_scroll();
-                    let rect = AnchorRect {
-                        x: position.x,
-                        y: position.y - scroll.y as f32,
-                        width: size.width,
-                        height: size.height,
-                    };
-                    (rect.y + rect.height > 0.0 && rect.y < view_height).then_some(rect)
-                });
-                if rect != self.last_anchor {
-                    self.last_anchor = rect;
-                    let _ = self.anchor_tx.unbounded_send(rect);
-                }
-            }
-
-            if document.is_animating() {
-                self.shell_provider.request_redraw();
-            }
-
-            let bounds = Rect::new(0.0, 0.0, width as f32, height as f32);
-            let mut recorder = PictureRecorder::new();
-            {
-                let recording = recorder.begin_recording(bounds, false);
-                let mut painter = SkiaScenePainter::new(recording, &mut self.cache);
-                paint_scene(&mut painter, document, scale as f64, width, height, 0, 0);
-            }
-            self.cache.next_gen();
-
-            self.picture = recorder.finish_recording_as_picture(None);
-            self.paint_key = Some(key);
+            let recording = recorder.begin_recording(bounds, false);
+            let mut painter = SkiaScenePainter::new(recording, &mut self.cache);
+            paint_scene(&mut painter, document, scale as f64, width, height, 0, 0);
         }
+        self.cache.next_gen();
 
-        if let Some(picture) = &self.picture {
-            canvas.draw_picture(picture, Some(&Matrix::translate((x, y))), None);
-        }
+        self.picture = recorder.finish_recording_as_picture(None);
+        self.paint_key = Some(key);
+        self.picture.clone()
     }
 
     pub fn mouse_move(&mut self, x: f32, y: f32) {
@@ -274,36 +538,19 @@ impl BlitzState {
         self.shell_provider.request_redraw();
     }
 
-    pub fn touch(&mut self, data: &TouchEventData, phase: TouchPhase) {
-        let id = BlitzPointerId::Finger(data.finger_id);
+    pub fn touch(&mut self, data: TouchInput, phase: TouchPhase) {
+        let id = data.id;
         let pressed = matches!(phase, TouchPhase::Started | TouchPhase::Moved);
-        let mut event = self.pointer_event(
-            data.element_location.x as f32,
-            data.element_location.y as f32,
-            MouseEventButton::Main,
-        );
+        let mut event = self.pointer_event(data.x, data.y, MouseEventButton::Main);
         event.id = id;
-        event.coords.screen_x = data.global_location.x as f32;
-        event.coords.screen_y = data.global_location.y as f32;
+        event.coords.screen_x = data.screen_x;
+        event.coords.screen_y = data.screen_y;
         event.buttons = if pressed {
             MouseEventButtons::from(MouseEventButton::Main)
         } else {
             MouseEventButtons::empty()
         };
-        event.details.pressure = if pressed {
-            match data.force {
-                Some(Force::Normalized(force)) => force,
-                Some(Force::Calibrated {
-                         force,
-                         max_possible_force,
-                         ..
-                     }) if max_possible_force > 0.0 => force / max_possible_force,
-                _ => 0.5,
-            }
-                .clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        event.details.pressure = if pressed { data.pressure } else { 0.0 };
         {
             let mut pointers = self.active_pointers.borrow_mut();
             let position = pointers.iter().position(|pointer| pointer.id == id);
@@ -343,35 +590,6 @@ impl BlitzState {
             buttons: self.buttons,
             mods: BlitzModifiers::empty(),
         }));
-    }
-
-    pub fn key(
-        &mut self,
-        key: &FreyaKey,
-        code: &FreyaCode,
-        modifiers: FreyaModifiers,
-        pressed: bool,
-    ) {
-        let event = BlitzKeyEvent {
-            key: convert_key(key),
-            code: convert_code(code),
-            modifiers: convert_modifiers(modifiers),
-            location: BlitzLocation::Standard,
-            is_auto_repeating: false,
-            is_composing: false,
-            state: if pressed {
-                KeyState::Pressed
-            } else {
-                KeyState::Released
-            },
-            text: key_text(key),
-        };
-        self.dispatch(if pressed {
-            UiEvent::KeyDown(event)
-        } else {
-            UiEvent::KeyUp(event)
-        });
-        self.shell_provider.request_redraw();
     }
 
     fn coords(&self, x: f32, y: f32) -> PointerCoords {
@@ -463,5 +681,141 @@ fn key_text(key: &FreyaKey) -> Option<SmolStr> {
     match key {
         FreyaKey::Character(text) => Some(SmolStr::new(text)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use super::*;
+    use futures_channel::mpsc::unbounded;
+
+    fn image_attributes(
+        state: &BlitzDocumentState,
+    ) -> Vec<(Option<String>, Option<String>, Option<String>)> {
+        let document = state.document.as_ref().unwrap();
+        document
+            .tree()
+            .iter()
+            .filter_map(|(_, node)| {
+                let element = node.data.downcast_element()?;
+                (element.name.local == local_name!("img")).then(|| {
+                    let attribute = |name: &str| {
+                        element
+                            .attrs
+                            .iter()
+                            .find(|attribute| attribute.name.local.to_string() == name)
+                            .map(|attribute| attribute.value.clone())
+                    };
+                    (
+                        attribute("src"),
+                        attribute("data-photon-remote-src"),
+                        attribute("data-photon-tracking"),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn remote_content_policy_loads_only_consented_images_and_survives_reload() {
+        let (wake, _) = unbounded();
+        let (navigate, _) = unbounded();
+        let (fetch, _) = unbounded();
+        let (anchor_tx, _) = unbounded();
+        let mut state = BlitzDocumentState::new(
+            wake,
+            navigate,
+            fetch,
+            ResourceCache::default(),
+            font_context(&[]),
+            None,
+            anchor_tx,
+            Arc::new(AtomicBool::new(true)),
+        );
+        let html = concat!(
+            "<img data-photon-remote-src='https://cdn.example.test/banner.png'>",
+            "<img data-photon-remote-src='https://tracker.example/pixel' data-photon-tracking='true'>",
+        );
+
+        state.load(html, None);
+        state.allow_remote_content(false, true);
+        let images = image_attributes(&state);
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].0, None);
+        assert_eq!(
+            images[0].1.as_deref(),
+            Some("https://cdn.example.test/banner.png")
+        );
+        assert_eq!(
+            images[1].0.as_deref(),
+            Some("https://tracker.example/pixel")
+        );
+        assert_eq!(images[1].1, None);
+        assert_eq!(images[1].2, None);
+
+        state.allow_remote_content(true, true);
+        let images = image_attributes(&state);
+        assert_eq!(
+            images[0].0.as_deref(),
+            Some("https://cdn.example.test/banner.png")
+        );
+        assert_eq!(images[0].1, None);
+
+        state.load(html, None);
+        let images = image_attributes(&state);
+        assert_eq!(
+            images[0].0.as_deref(),
+            Some("https://cdn.example.test/banner.png")
+        );
+        assert_eq!(
+            images[1].0.as_deref(),
+            Some("https://tracker.example/pixel")
+        );
+    }
+
+    #[test]
+    fn loading_a_document_does_not_wait_for_renderer_work() {
+        let (wake, _) = unbounded();
+        let (navigate, _) = unbounded();
+        let (fetch, _) = unbounded();
+        let (anchor_tx, _) = unbounded();
+        let (cursor_tx, _) = unbounded();
+        let state = BlitzState::new(
+            wake,
+            navigate,
+            fetch,
+            ResourceCache::default(),
+            Vec::new(),
+            None,
+            anchor_tx,
+            cursor_tx,
+        );
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        state.send(move |_| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("renderer should start the blocking test task");
+
+        let (loaded_tx, loaded_rx) = mpsc::channel();
+        let caller = thread::spawn(move || {
+            let mut state = state;
+            state.load("<p>Document content</p>", None);
+            let _ = loaded_tx.send(());
+        });
+        let completed_while_renderer_was_busy =
+            loaded_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+
+        let _ = release_tx.send(());
+        caller.join().expect("load caller should complete");
+        assert!(
+            completed_while_renderer_was_busy,
+            "loading should enqueue work rather than wait for the renderer"
+        );
     }
 }

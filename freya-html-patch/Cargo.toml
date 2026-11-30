@@ -60,6 +60,7 @@ version = "=0.3.0-beta.3"
 features = [
     "default",
     "floats",
+    "parallel-construct",
 ]
 
 [dependencies.blitz-html]

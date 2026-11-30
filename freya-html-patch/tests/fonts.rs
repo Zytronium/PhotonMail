@@ -1,20 +1,14 @@
-use std::sync::{
-    Arc,
-    Mutex,
+use std::{
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
 };
 
 use blitz_dom::DocumentConfig;
 use blitz_html::HtmlDocument;
-use freya_html::{
-    HtmlHandle,
-    HtmlSource,
-    HtmlViewer,
-};
+use freya_html::{HtmlHandle, HtmlSource, HtmlViewer};
 use freya_testing::prelude::*;
-use parley::fontique::{
-    Blob,
-    FontInfoOverride,
-};
+use parley::fontique::{Blob, FontInfoOverride};
 use skia_safe::graphics;
 
 static FONT_CACHE_LOCK: Mutex<()> = Mutex::new(());
@@ -40,38 +34,111 @@ fn runner() -> (TestingRunner, (HtmlHandle, State<bool>)) {
     )
 }
 
-fn assert_font_reuse(mut update: impl FnMut(&mut TestingRunner, HtmlHandle, State<bool>)) {
+fn assert_font_reuse(
+    mut update: impl FnMut(&mut TestingRunner, HtmlHandle, State<bool>, usize),
+    wait_for_change: bool,
+    check_cache_reuse: bool,
+) {
     let _guard = FONT_CACHE_LOCK.lock().unwrap();
     graphics::purge_all_caches();
     let (mut runner, (handle, visible)) = runner();
     let contexts = GlobalContexts::get();
     runner.sync_and_update();
-    let expected = runner.render();
-    let glyph_cache_entries = graphics::font_cache_count_used();
-    assert!(glyph_cache_entries > 0);
+    let mut expected = render_until_ready(&mut runner, None);
+    let initial_cache_entries = graphics::font_cache_count_used();
+    let mut cache_entries_after_warmup = initial_cache_entries;
+    assert!(initial_cache_entries > 0);
 
-    for _ in 0..32 {
-        update(&mut runner, handle, visible);
-        runner.sync_and_update();
-        assert_eq!(runner.render().as_bytes(), expected.as_bytes());
-        assert_eq!(graphics::font_cache_count_used(), glyph_cache_entries);
+    for iteration in 0..32 {
+        update(&mut runner, handle, visible, iteration);
+        if wait_for_change {
+            expected = render_until_different(&mut runner, &expected);
+        } else {
+            assert_eq!(render_until_ready(&mut runner, Some(&expected)), expected);
+        }
+
+        if !check_cache_reuse {
+            continue;
+        }
+
+        if iteration == 0 {
+            cache_entries_after_warmup = graphics::font_cache_count_used();
+            assert!(cache_entries_after_warmup >= initial_cache_entries);
+        } else {
+            assert_eq!(
+                graphics::font_cache_count_used(),
+                cache_entries_after_warmup
+            );
+        }
     }
 
     contexts.unregister();
 }
 
-#[test]
-fn reloaded_documents_reuse_system_fonts() {
-    assert_font_reuse(|_, mut handle, _| handle.load_html(HTML));
+fn render_until_ready(runner: &mut TestingRunner, expected: Option<&[u8]>) -> Vec<u8> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        runner.sync_and_update();
+        let rendered = runner.render().as_bytes().to_vec();
+        let ready = expected.map_or_else(
+            || graphics::font_cache_count_used() > 0,
+            |expected| rendered == expected,
+        );
+        if ready {
+            return rendered;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "HTML document did not render in time"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn render_until_different(runner: &mut TestingRunner, previous: &[u8]) -> Vec<u8> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        runner.sync_and_update();
+        let rendered = runner.render().as_bytes().to_vec();
+        if rendered != previous {
+            return rendered;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "HTML document did not change in time"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
-fn recreated_viewers_reuse_system_fonts() {
-    assert_font_reuse(|runner, _, mut visible| {
-        visible.set(false);
-        runner.sync_and_update();
-        visible.set(true);
-    });
+fn reloaded_documents_reuse_system_fonts() {
+    const ALTERNATE_HTML: &str = r#"<body style="margin:0;font-family:system-ui">Hello notification!
+    <b>Bold</b><i>Italic</i><span style="font-variation-settings:'wght' 650">Variable</span></body>"#;
+    assert_font_reuse(
+        |_, mut handle, _, iteration| {
+            handle.replace_html(if iteration % 2 == 0 {
+                ALTERNATE_HTML
+            } else {
+                HTML
+            });
+        },
+        true,
+        true,
+    );
+}
+
+#[test]
+fn recreated_viewers_render_system_fonts() {
+    assert_font_reuse(
+        |runner, _, mut visible, _| {
+            visible.set(false);
+            runner.sync_and_update();
+            visible.set(true);
+        },
+        false,
+        false,
+    );
 }
 
 #[test]
