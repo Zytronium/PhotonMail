@@ -9,7 +9,7 @@ use reqwest::{Client, redirect::Policy};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::{Host, Url};
 
-const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const MAX_OUTSTANDING_FETCHES: usize = 4;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -310,6 +310,16 @@ mod tests {
         assert!(append_bounded_chunk(&mut body, b"56", 6));
         assert!(!append_bounded_chunk(&mut body, b"7", 6));
         assert_eq!(body, b"123456");
+    }
+
+    #[test]
+    fn remote_body_limit_allows_the_reported_email_gif() {
+        const EMAIL_GIF_BYTES: usize = 9_345_050;
+
+        assert!(
+            EMAIL_GIF_BYTES <= MAX_BODY_BYTES,
+            "the reported GIF is rejected by the remote body-size limit"
+        );
     }
 
     #[test]

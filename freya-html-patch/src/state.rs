@@ -13,6 +13,7 @@ use atomic_refcell::AtomicRefCell;
 use blitz_dom::{
     Document, DocumentConfig, DocumentMutator, LocalName, Namespace, QualName, StyleThreading,
     local_name,
+    node::{ImageData, RasterImageData},
 };
 use blitz_html::HtmlDocument;
 use blitz_paint::paint_scene;
@@ -42,7 +43,10 @@ use crate::{
     cache::ResourceCache,
     fonts::font_context,
     handle::{AnchorRect, ElementHit},
-    net::{FetchRequest, FreyaNavigationProvider, FreyaShellProvider, HttpNetProvider},
+    net::{
+        FetchRequest, FreyaNavigationProvider, FreyaShellProvider, GifAnimationContext,
+        GifFrameUpdate, HttpNetProvider,
+    },
 };
 
 type WorkerTask = Box<dyn FnOnce(&mut BlitzDocumentState) + Send>;
@@ -54,6 +58,7 @@ enum WorkerCommand {
         height: u32,
         scale: f32,
     },
+    GifFrame,
     ElementsAt {
         x: f32,
         y: f32,
@@ -68,6 +73,7 @@ pub(crate) struct BlitzState {
     cursor: Arc<Mutex<Option<cursor_icon::CursorIcon>>>,
     cursor_updates: UnboundedSender<Option<cursor_icon::CursorIcon>>,
     redraw: Arc<AtomicBool>,
+    paint_pending: Arc<AtomicBool>,
     wake: UnboundedSender<()>,
     paint_key: Option<(u32, u32, u32)>,
 }
@@ -85,12 +91,19 @@ impl BlitzState {
     ) -> Self {
         let font_context = font_context(&fonts);
         let (command_tx, command_rx) = mpsc::channel();
+        let gif_frame_commands = command_tx.clone();
+        let gif_animations = GifAnimationContext::new(move || {
+            gif_frame_commands.send(WorkerCommand::GifFrame).is_ok()
+        });
         let picture = Arc::new(Mutex::new(None));
         let cursor = Arc::new(Mutex::new(None));
         let redraw = Arc::new(AtomicBool::new(true));
+        let paint_pending = Arc::new(AtomicBool::new(false));
         let worker_picture = picture.clone();
         let worker_redraw = redraw.clone();
+        let worker_paint_pending = paint_pending.clone();
         let worker_wake = wake.clone();
+        let worker_gif_animations = gif_animations.clone();
 
         if let Err(error) = thread::Builder::new()
             .name("html-document-renderer".to_string())
@@ -104,7 +117,9 @@ impl BlitzState {
                     anchor_id,
                     anchor_tx,
                     worker_redraw,
+                    worker_gif_animations,
                 );
+                let mut last_paint = None;
 
                 while let Ok(command) = command_rx.recv() {
                     match command {
@@ -114,10 +129,22 @@ impl BlitzState {
                             height,
                             scale,
                         } => {
+                            last_paint = Some((width, height, scale));
                             if let Some(picture) = document.render(width, height, scale) {
                                 *worker_picture.lock().unwrap() = Some(picture);
                             }
+                            worker_paint_pending.store(false, Ordering::Release);
                             let _ = worker_wake.unbounded_send(());
+                        }
+                        WorkerCommand::GifFrame => {
+                            if document.apply_pending_gif_frames()
+                                && let Some((width, height, scale)) = last_paint
+                            {
+                                if let Some(picture) = document.render(width, height, scale) {
+                                    *worker_picture.lock().unwrap() = Some(picture);
+                                }
+                                let _ = worker_wake.unbounded_send(());
+                            }
                         }
                         WorkerCommand::ElementsAt { x, y, response } => {
                             let _ = response.send(document.elements_at(x, y));
@@ -135,6 +162,7 @@ impl BlitzState {
             cursor,
             cursor_updates,
             redraw,
+            paint_pending,
             wake,
             paint_key: None,
         }
@@ -161,16 +189,29 @@ impl BlitzState {
         }
 
         let key = (width, height, scale.to_bits());
-        if self.redraw.swap(false, Ordering::Relaxed)
-            || self.paint_key != Some(key)
-            || self.picture.lock().unwrap().is_none()
+        let redraw_requested = self.redraw.swap(false, Ordering::AcqRel);
+        if redraw_requested || self.paint_key != Some(key) || self.picture.lock().unwrap().is_none()
         {
-            self.paint_key = Some(key);
-            let _ = self.commands.send(WorkerCommand::Paint {
-                width,
-                height,
-                scale,
-            });
+            if self
+                .paint_pending
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.paint_key = Some(key);
+                if self
+                    .commands
+                    .send(WorkerCommand::Paint {
+                        width,
+                        height,
+                        scale,
+                    })
+                    .is_err()
+                {
+                    self.paint_pending.store(false, Ordering::Release);
+                }
+            } else if redraw_requested {
+                self.redraw.store(true, Ordering::Release);
+            }
         }
 
         if let Some(picture) = self.picture.lock().unwrap().as_ref() {
@@ -291,6 +332,7 @@ struct BlitzDocumentState {
     document: Option<HtmlDocument>,
     font_context: blitz_dom::FontContext,
     net_provider: Arc<dyn NetProvider>,
+    gif_animations: Arc<GifAnimationContext>,
     shell_provider: Arc<dyn ShellProvider>,
     navigation_provider: Arc<dyn NavigationProvider>,
     cache: SkiaSceneCache,
@@ -318,18 +360,22 @@ impl BlitzDocumentState {
         anchor_id: Option<String>,
         anchor_tx: UnboundedSender<Option<AnchorRect>>,
         redraw: Arc<AtomicBool>,
+        gif_animations: Arc<GifAnimationContext>,
     ) -> Self {
+        let shell_provider: Arc<dyn ShellProvider> = Arc::new(FreyaShellProvider {
+            redraw: redraw.clone(),
+            wake,
+        });
         Self {
             document: None,
             font_context,
             net_provider: Arc::new(HttpNetProvider {
                 fetch,
                 cache: resource_cache,
+                gif_animations: gif_animations.clone(),
             }),
-            shell_provider: Arc::new(FreyaShellProvider {
-                redraw: redraw.clone(),
-                wake,
-            }),
+            gif_animations,
+            shell_provider,
             navigation_provider: Arc::new(FreyaNavigationProvider { navigate }),
             cache: SkiaSceneCache::new(),
             picture: None,
@@ -346,6 +392,7 @@ impl BlitzDocumentState {
     }
 
     pub fn load(&mut self, html: &str, base_url: Option<String>) {
+        self.gif_animations.start_document();
         let config = DocumentConfig {
             base_url,
             net_provider: Some(self.net_provider.clone()),
@@ -361,6 +408,50 @@ impl BlitzDocumentState {
         self.paint_key = None;
         self.last_anchor = None;
         self.shell_provider.request_redraw();
+    }
+
+    fn apply_pending_gif_frames(&mut self) -> bool {
+        if let Some(frame) = self.gif_animations.take_latest_frame() {
+            if frame.generation == self.gif_animations.generation() {
+                self.apply_gif_frame(frame);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn apply_gif_frame(&mut self, frame: GifFrameUpdate) {
+        let Some(document) = self.document.as_mut() else {
+            return;
+        };
+        let matching_images = document
+            .tree()
+            .iter()
+            .filter_map(|(node_id, node)| {
+                let element = node.data.downcast_element()?;
+                (element.name.local == local_name!("img")
+                    && element.attr(local_name!("src")) == Some(frame.url.as_str()))
+                .then_some(node_id)
+            })
+            .collect::<Vec<_>>();
+        if matching_images.is_empty() {
+            return;
+        }
+
+        let mut inner = document.inner_mut();
+        for node_id in matching_images {
+            if let Some(image_data) = inner
+                .get_node_mut(node_id)
+                .and_then(|node| node.data.downcast_element_mut())
+                .and_then(|element| element.image_data_mut())
+            {
+                *image_data = ImageData::Raster(RasterImageData::new(
+                    frame.width,
+                    frame.height,
+                    frame.pixels.clone(),
+                ));
+            }
+        }
     }
 
     pub fn allow_remote_content(&mut self, allow_remote_images: bool, allow_tracking_pixels: bool) {
@@ -433,6 +524,7 @@ impl BlitzDocumentState {
 
     /// Resolve and record a document frame on the renderer thread.
     pub fn render(&mut self, width: u32, height: u32, scale: f32) -> Option<Picture> {
+        self.apply_pending_gif_frames();
         let Some(document) = self.document.as_mut() else {
             return None;
         };
@@ -642,6 +734,12 @@ impl BlitzDocumentState {
     }
 }
 
+impl Drop for BlitzDocumentState {
+    fn drop(&mut self) {
+        self.gif_animations.start_document();
+    }
+}
+
 fn map_button(button: Option<FreyaMouseButton>) -> MouseEventButton {
     match button {
         Some(FreyaMouseButton::Right) => MouseEventButton::Secondary,
@@ -689,6 +787,7 @@ mod tests {
     use std::{sync::mpsc, thread, time::Duration};
 
     use super::*;
+    use blitz_dom::node::SpecialElementData;
     use futures_channel::mpsc::unbounded;
 
     fn image_attributes(
@@ -733,6 +832,7 @@ mod tests {
             None,
             anchor_tx,
             Arc::new(AtomicBool::new(true)),
+            GifAnimationContext::new(|| true),
         );
         let html = concat!(
             "<img data-photon-remote-src='https://cdn.example.test/banner.png'>",
@@ -773,6 +873,82 @@ mod tests {
             images[1].0.as_deref(),
             Some("https://tracker.example/pixel")
         );
+    }
+
+    #[test]
+    fn gif_frames_update_only_images_with_the_matching_source() {
+        let (wake, _) = unbounded();
+        let (navigate, _) = unbounded();
+        let (fetch, _) = unbounded();
+        let (anchor_tx, _) = unbounded();
+        let mut state = BlitzDocumentState::new(
+            wake,
+            navigate,
+            fetch,
+            ResourceCache::default(),
+            font_context(&[]),
+            None,
+            anchor_tx,
+            Arc::new(AtomicBool::new(true)),
+            GifAnimationContext::new(|| true),
+        );
+        let url = "https://cdn.example.test/animated.gif";
+        state.load(
+            &format!("<img src='{url}'><img data-photon-remote-src='{url}'>"),
+            None,
+        );
+
+        let image_id = state
+            .document
+            .as_ref()
+            .unwrap()
+            .tree()
+            .iter()
+            .find_map(|(node_id, node)| {
+                let element = node.data.downcast_element()?;
+                (element.name.local == local_name!("img")
+                    && element.attr(local_name!("src")) == Some(url))
+                .then_some(node_id)
+            })
+            .unwrap();
+        let mut document = state.document.as_mut().unwrap().inner_mut();
+        let element = document
+            .get_node_mut(image_id)
+            .unwrap()
+            .data
+            .downcast_element_mut()
+            .unwrap();
+        element.special_data = SpecialElementData::Image(Box::new(ImageData::Raster(
+            RasterImageData::new(1, 1, Arc::new(vec![0; 4])),
+        )));
+        drop(document);
+
+        state.apply_gif_frame(GifFrameUpdate {
+            url: url.to_string(),
+            generation: state.gif_animations.generation(),
+            width: 2,
+            height: 1,
+            pixels: Arc::new(vec![255; 8]),
+        });
+
+        let rendered_size = state
+            .document
+            .as_ref()
+            .unwrap()
+            .tree()
+            .iter()
+            .find_map(|(_, node)| {
+                let element = node.data.downcast_element()?;
+                (element.attr(local_name!("src")) == Some(url))
+                    .then(|| {
+                        element
+                            .raster_image_data()
+                            .map(|data| (data.width, data.height))
+                    })
+                    .flatten()
+            });
+        assert_eq!(rendered_size, Some((2, 1)));
+        assert_eq!(image_attributes(&state)[1].0, None);
     }
 
     #[test]
