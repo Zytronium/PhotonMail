@@ -41,6 +41,12 @@ static RE_CSS_TEXT_COLOR: LazyLock<Regex> =
 static RE_COLOR_SCHEME_DARK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)(?:color-scheme\s*:\s*[^;"}]*\bdark\b|<meta[^>]*name=["']color-scheme["'][^>]*dark|supported-color-schemes[^>]*dark)"#).unwrap()
 });
+static RE_PAGE_RULE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)(?:^|[}\s,>])(?:html|body)\s*(?:,\s*(?:html|body)\s*)*\{([^}]*)\}").unwrap()
+});
+static RE_BODY_BGCOLOR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<body\b[^>]*?\bbgcolor\s*=\s*["']?([^"'\s>]+)"#).unwrap()
+});
 static RE_STYLE_BLOCK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<style\b[^>]*>(.*?)</style\s*>").unwrap());
 static RE_BODY_TAG: LazyLock<Regex> =
@@ -67,7 +73,7 @@ static RE_INTERNAL_IMG_ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?i)\s+data-photon-(?:remote-src|tracking)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?"#,
     )
-    .unwrap()
+        .unwrap()
 });
 static RE_IMG_ALT_ATTRIBUTE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)\s+alt\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap());
@@ -138,6 +144,69 @@ fn has_authored_background(html: &str) -> bool {
                 value.as_str(),
                 "transparent" | "none" | "initial" | "unset" | "revert"
             )
+    })
+}
+
+/// True when the message's authored text colors are mostly light, meaning it was
+/// designed to sit on a dark surface. Messages with no authored text color use the
+/// default dark text and are not considered light.
+fn uses_light_text(html: &str) -> bool {
+    let (mut light, mut dark) = (0usize, 0usize);
+    for captures in RE_CSS_TEXT_COLOR.captures_iter(html) {
+        let value = &captures[3];
+        if value.to_ascii_lowercase().contains("var(") {
+            continue;
+        }
+        let Some(color) = RE_CSS_COLOR
+            .find_iter(value)
+            .find_map(|color| parse_color(color.as_str()))
+        else {
+            continue;
+        };
+        if luminance(color) >= 0.55 {
+            light += 1;
+        } else {
+            dark += 1;
+        }
+    }
+    light > dark
+}
+
+/// True when the message itself paints the whole page (html/body) with a dark
+/// color. Messages that do this were designed for a dark surface. Anything else,
+/// including messages that only color a header bar or an inner table, sits on the
+/// page canvas, which email clients show as white.
+fn paints_dark_page_background(html: &str) -> bool {
+    let is_dark = |value: &str| {
+        let value = value.trim().trim_end_matches("!important").trim();
+        RE_CSS_COLOR
+            .find_iter(value)
+            .find_map(|color| parse_color(color.as_str()))
+            .is_some_and(|color| luminance(color) < 0.35)
+    };
+    let declaration_is_dark = |css: &str| {
+        RE_BG_DECL
+            .captures_iter(css)
+            .any(|background| is_dark(&background[1]))
+    };
+
+    if RE_BODY_BGCOLOR
+        .captures(html)
+        .is_some_and(|captures| is_dark(&captures[1]))
+    {
+        return true;
+    }
+    if RE_BODY_TAG.captures_iter(html).any(|captures| {
+        RE_STYLE_ATTRIBUTE
+            .captures(&captures[1])
+            .is_some_and(|style| declaration_is_dark(&style[1]))
+    }) {
+        return true;
+    }
+    RE_STYLE_BLOCK.captures_iter(html).any(|block| {
+        RE_PAGE_RULE
+            .captures_iter(&block[1])
+            .any(|rule| declaration_is_dark(&rule[1]))
     })
 }
 
@@ -270,6 +339,23 @@ fn sanitize_html_with_policy_and_theme(
     } else {
         "<style>a{cursor:pointer!important}</style>".to_string()
     };
+    // Text that will not be rendered in the theme's light color (white-ish in the
+    // dark themes) needs a white surface behind it. Backgroundless messages were
+    // just recolored for the theme, so they only need it in the light theme, where
+    // their text was darkened. Messages with some authored background keep their
+    // text colors, so, like in other email clients, the page canvas behind them is
+    // white unless the message paints the whole page dark itself (or opts in to
+    // dark mode). Colored header bars or inner tables do not count as that. The rule is not `!important` and goes first, so any
+    // background the email sets on html/body overrides it.
+    let on_dark_theme = matches!(theme, ThemeMode::Dark | ThemeMode::Black);
+    let needs_white_surface = if on_dark_theme {
+        has_background && !has_dark_color_scheme && !paints_dark_page_background(html)
+    } else {
+        !has_background || !uses_light_text(&result)
+    };
+    if needs_white_surface {
+        result.insert_str(0, "<style>html,body{background:#fff}</style>");
+    }
     // Blitz applies the browser default `border-spacing: 2px` to every table, and
     // does not map `cellspacing="0"` onto it. Email layouts nest tables many levels
     // deep, so the spacing accumulates into a visible shift and overflow. Start from
@@ -446,7 +532,7 @@ fn sanitize_fragment(
             let is_tracking_pixel = tag == "img"
                 && attribute == "src"
                 && normalized_web_resource_reference(value)
-                    .is_some_and(|source| tracking_pixel_sources.contains(&source));
+                .is_some_and(|source| tracking_pixel_sources.contains(&source));
             if is_tracking_pixel && !allow_tracking_pixels {
                 tracking_pixels_blocked_for_filter.fetch_add(1, Ordering::Relaxed);
             }
@@ -454,10 +540,10 @@ fn sanitize_fragment(
                 && is_web_resource_reference(value)
                 && !is_private_network_reference(value)
                 && (if is_tracking_pixel {
-                    allow_tracking_pixels
-                } else {
-                    allow_remote
-                });
+                allow_tracking_pixels
+            } else {
+                allow_remote
+            });
             if is_resource && !allowed_embedded_resource && !allowed_remote_resource {
                 blocked_for_filter.fetch_add(1, Ordering::Relaxed);
                 return None;
@@ -864,8 +950,8 @@ fn is_safe_css_selector(selector: &str) -> bool {
     !selector.is_empty()
         && selector.len() <= 4096
         && !selector
-            .chars()
-            .any(|character| character.is_control() || matches!(character, '<' | '>' | '\\' | '@'))
+        .chars()
+        .any(|character| character.is_control() || matches!(character, '<' | '>' | '\\' | '@'))
 }
 
 fn is_safe_media_rule(rule: &str) -> bool {
@@ -874,13 +960,13 @@ fn is_safe_media_rule(rule: &str) -> bool {
     };
     !condition.trim().is_empty()
         && condition.chars().all(|character| {
-            character.is_ascii_alphanumeric()
-                || character.is_ascii_whitespace()
-                || matches!(
+        character.is_ascii_alphanumeric()
+            || character.is_ascii_whitespace()
+            || matches!(
                     character,
                     '-' | '_' | ':' | '(' | ')' | '.' | ',' | '%' | '/'
                 )
-        })
+    })
 }
 
 fn sanitize_css_declarations(declarations: &str) -> String {
@@ -1028,13 +1114,13 @@ fn is_private_network_reference(value: &str) -> bool {
                     || address.is_unspecified()
                     || address.is_multicast()
                     || address.to_ipv4_mapped().is_some_and(|mapped| {
-                        mapped.is_private()
-                            || mapped.is_loopback()
-                            || mapped.is_link_local()
-                            || mapped.is_unspecified()
-                            || mapped.is_broadcast()
-                            || mapped.is_multicast()
-                    })
+                    mapped.is_private()
+                        || mapped.is_loopback()
+                        || mapped.is_link_local()
+                        || mapped.is_unspecified()
+                        || mapped.is_broadcast()
+                        || mapped.is_multicast()
+                })
             }
         })
 }
@@ -1217,7 +1303,7 @@ impl Component for SecureHtmlViewer {
             } else {
                 pointer_x - tooltip_width - 30.
             }
-            .clamp(8., max_tooltip_x);
+                .clamp(8., max_tooltip_x);
             let tooltip_height = 48.;
             let max_tooltip_y = (root_size.height - tooltip_height - 8.).max(8.);
             let tooltip_y = if pointer_y + 10. + tooltip_height <= root_size.height - 8. {
@@ -1225,7 +1311,7 @@ impl Component for SecureHtmlViewer {
             } else {
                 pointer_y - tooltip_height - 8.
             }
-            .clamp(8., max_tooltip_y);
+                .clamp(8., max_tooltip_y);
             let mut privacy_info = rect()
                 .width(Size::px(24.))
                 .height(Size::px(24.))
@@ -1513,12 +1599,12 @@ mod tests {
     #[test]
     fn html5_sanitization_removes_obfuscated_active_markup_without_rewriting_text() {
         let html = concat!(
-            "<p>javascript: is mentioned as plain text.</p>",
-            "<SCRIPT>script text should be removed</SCRIPT >",
-            "<script>unclosed script text should also be removed",
-            "<img/onerror=alert(1) src='x'>",
-            "<img src=x onerror=alert(2)>",
-            "<a href='javascript:alert(3)'>unsafe link</a>",
+        "<p>javascript: is mentioned as plain text.</p>",
+        "<SCRIPT>script text should be removed</SCRIPT >",
+        "<script>unclosed script text should also be removed",
+        "<img/onerror=alert(1) src='x'>",
+        "<img src=x onerror=alert(2)>",
+        "<a href='javascript:alert(3)'>unsafe link</a>",
         );
 
         let sanitized = sanitize_html(html).sanitized.to_ascii_lowercase();
@@ -1532,9 +1618,9 @@ mod tests {
     #[test]
     fn remote_images_are_blocked_by_default_but_tracking_pixels_require_separate_opt_in() {
         let html = concat!(
-            "<img src='https://tracker.example/pixel' width='1' alt='open tracker' data-id='abc' height='1'>",
-            "<img src='https://example.test/collections/banner.png' width='500' height='120'>",
-            "<img src='https://spacer.example/spacer.gif' width='1' height='20'>",
+        "<img src='https://tracker.example/pixel' width='1' alt='open tracker' data-id='abc' height='1'>",
+        "<img src='https://example.test/collections/banner.png' width='500' height='120'>",
+        "<img src='https://spacer.example/spacer.gif' width='1' height='20'>",
         );
 
         let blocked = sanitize_html(html);
@@ -1658,12 +1744,12 @@ mod tests {
     #[test]
     fn safe_email_stylesheets_are_kept_without_enabling_css_resources() {
         let html = concat!(
-            "<style>",
-            "body { width: 720px; max-width: 720px; margin: 0 auto; }",
-            ".message { width: 720px; color: #333; background-image: url(https://tracker.example/bg); }",
-            "@import url(https://tracker.example/import.css);",
-            "@media screen and (max-width: 600px) { .message { max-width: 100%; } }",
-            "</style><div class='message'>Message</div>"
+        "<style>",
+        "body { width: 720px; max-width: 720px; margin: 0 auto; }",
+        ".message { width: 720px; color: #333; background-image: url(https://tracker.example/bg); }",
+        "@import url(https://tracker.example/import.css);",
+        "@media screen and (max-width: 600px) { .message { max-width: 100%; } }",
+        "</style><div class='message'>Message</div>"
         );
 
         let sanitized = sanitize_html(html).sanitized;
@@ -1688,7 +1774,59 @@ mod tests {
             sanitized.contains("html,body{color:#e5e7eb!important}"),
             "{sanitized}"
         );
+        assert!(!sanitized.contains("html,body{background:#fff}"), "{sanitized}");
         assert!(!sanitized.contains("filter:invert"), "{sanitized}");
+    }
+
+    #[test]
+    fn dark_text_with_a_partial_background_gets_a_white_surface_in_dark_themes() {
+        for theme in [ThemeMode::Dark, ThemeMode::Black] {
+            let sanitized = sanitize_html_for_theme(
+                concat!(
+                "<p style=\"color:#222\">Message text</p>",
+                "<a style=\"background:#2563eb;color:#fff\">Confirm</a>",
+                ),
+                theme,
+            )
+                .sanitized;
+
+            assert!(sanitized.contains("html,body{background:#fff}"), "{sanitized}");
+            assert!(sanitized.contains("color:#222"), "{sanitized}");
+            assert!(!sanitized.contains("html,body{color:"), "{sanitized}");
+        }
+    }
+
+    #[test]
+    fn header_bar_with_light_text_does_not_hide_dark_text_on_the_page() {
+        let sanitized = sanitize_html(concat!(
+        "<table bgcolor=\"#1a4480\" width=\"100%\"><tr><td style=\"color:#fff\">Agency</td></tr></table>",
+        "<h1 style=\"color:#1a4480\">Title</h1>",
+        "<table bgcolor=\"#fafafa\"><tr><td style=\"color:#111\">Body</td></tr></table>",
+        "<span style=\"color:#fff\">a</span><span style=\"color:#fff\">b</span>",
+        ))
+            .sanitized;
+
+        assert!(sanitized.contains("html,body{background:#fff}"), "{sanitized}");
+    }
+
+    #[test]
+    fn light_text_with_a_background_gets_no_white_surface_in_dark_themes() {
+        let sanitized = sanitize_html(
+            "<body style=\"background:#0b1020;color:#f5f5f5\"><p style=\"color:#eee\">Hi</p></body>",
+        )
+            .sanitized;
+
+        assert!(!sanitized.contains("html,body{background:#fff}"), "{sanitized}");
+    }
+
+    #[test]
+    fn dark_scheme_emails_get_no_white_surface_in_dark_themes() {
+        let sanitized = sanitize_html(
+            "<style>html{color-scheme:dark;background:#000}.copy{color:#222}</style><p class=\"copy\">Text</p>",
+        )
+            .sanitized;
+
+        assert!(!sanitized.contains("html,body{background:#fff}"), "{sanitized}");
     }
 
     #[test]
@@ -1703,6 +1841,7 @@ mod tests {
         );
         assert!(sanitized.contains("color:#2e2e2e"), "{sanitized}");
         assert!(!sanitized.contains("color:#e5e7eb"), "{sanitized}");
+        assert!(sanitized.contains("html,body{background:#fff}"), "{sanitized}");
     }
 
     #[test]
@@ -1711,7 +1850,7 @@ mod tests {
             "<style>html{color-scheme:dark}.copy{color:#fff}</style><p class=\"copy\">Text</p>",
             ThemeMode::Light,
         )
-        .sanitized;
+            .sanitized;
 
         assert!(
             sanitized.contains("html,body{color:#20222b!important}"),
@@ -1723,10 +1862,10 @@ mod tests {
     #[test]
     fn white_background_emails_keep_their_authored_background_and_text_colors() {
         let sanitized = sanitize_html(concat!(
-            "<style>body{background-color:#fff}.copy{color:#222}</style>",
-            "<body><p class=\"copy\">Message text</p></body>",
+        "<style>body{background-color:#fff}.copy{color:#222}</style>",
+        "<body><p class=\"copy\">Message text</p></body>",
         ))
-        .sanitized;
+            .sanitized;
 
         assert!(sanitized.contains("background-color:#fff"), "{sanitized}");
         assert!(sanitized.contains("color:#222"), "{sanitized}");
@@ -1737,16 +1876,16 @@ mod tests {
     #[test]
     fn common_inline_email_background_styles_survive_sanitization() {
         let sanitized = sanitize_html(concat!(
-            "<body style=\"margin:0;padding:0;font-family:'Helvetica Neue',Arial,sans-serif; ",
-            "background:linear-gradient(to bottom,#020617,#000000);color:#ededed\">",
-            "<table style=\"background:linear-gradient(to bottom, rgba(30, 58, 138, 0.8), ",
-            "rgba(15, 23, 42, 0.9)); border-radius:12px;overflow:hidden; ",
-            "box-shadow:0 10px 40px rgba(0, 0, 0, 0.5)\">",
-            "<a style=\"display:inline-block;padding:16px 48px;background:#2563eb;color:#fff; ",
-            "text-decoration:none;border-radius:8px;box-shadow:0 4px 14px rgba(37,99,235,.4); ",
-            "transition:background .2s\">Confirm</a></table></body>",
+        "<body style=\"margin:0;padding:0;font-family:'Helvetica Neue',Arial,sans-serif; ",
+        "background:linear-gradient(to bottom,#020617,#000000);color:#ededed\">",
+        "<table style=\"background:linear-gradient(to bottom, rgba(30, 58, 138, 0.8), ",
+        "rgba(15, 23, 42, 0.9)); border-radius:12px;overflow:hidden; ",
+        "box-shadow:0 10px 40px rgba(0, 0, 0, 0.5)\">",
+        "<a style=\"display:inline-block;padding:16px 48px;background:#2563eb;color:#fff; ",
+        "text-decoration:none;border-radius:8px;box-shadow:0 4px 14px rgba(37,99,235,.4); ",
+        "transition:background .2s\">Confirm</a></table></body>",
         ))
-        .sanitized;
+            .sanitized;
 
         assert!(sanitized.contains("body{margin:0;padding:0"), "{sanitized}");
         assert!(
@@ -1767,12 +1906,12 @@ mod tests {
     #[test]
     fn remote_css_and_non_web_link_schemes_are_removed() {
         let html = concat!(
-            "<style>@import url('https://tracker.example/style.css');</style>",
-            "<p style=\"background:URL(https://tracker.example/bg.png);color:#333\">text</p>",
-            "<a href='file:///etc/passwd'>file</a>",
-            "<a href='/relative/path'>relative</a>",
-            "<a href='cid:embedded@example.test'>cid</a>",
-            "<a href='mailto:someone@example.test'>mail</a>",
+        "<style>@import url('https://tracker.example/style.css');</style>",
+        "<p style=\"background:URL(https://tracker.example/bg.png);color:#333\">text</p>",
+        "<a href='file:///etc/passwd'>file</a>",
+        "<a href='/relative/path'>relative</a>",
+        "<a href='cid:embedded@example.test'>cid</a>",
+        "<a href='mailto:someone@example.test'>mail</a>",
         );
 
         let sanitized = sanitize_html(html).sanitized;
@@ -1788,13 +1927,13 @@ mod tests {
     #[test]
     fn explicitly_allowed_remote_content_still_cannot_reach_local_network_hosts() {
         let html = concat!(
-            "<img src='http://127.0.0.1/private' alt='private server'>",
-            "<img src='http://192.168.1.1/admin'>",
-            "<img src='http://[::1]/private'>",
-            "<img src='http://printer.local./status'>",
-            "<img src='HTTPS://127.0.0.1./private'>",
-            "<img srcset='https://cdn.example.com/image.png 1x, http://127.0.0.1/pixel 2x'>",
-            "<img src='https://cdn.example.com/image.png'>",
+        "<img src='http://127.0.0.1/private' alt='private server'>",
+        "<img src='http://192.168.1.1/admin'>",
+        "<img src='http://[::1]/private'>",
+        "<img src='http://printer.local./status'>",
+        "<img src='HTTPS://127.0.0.1./private'>",
+        "<img srcset='https://cdn.example.com/image.png 1x, http://127.0.0.1/pixel 2x'>",
+        "<img src='https://cdn.example.com/image.png'>",
         );
 
         let allowed = sanitize_html_with_policy(html, true, false);
@@ -1869,7 +2008,7 @@ mod tests {
              <table><tr><td style='display:table-cell;width:100%'>Cell</td></tr></table>\
              <div style='display:table-row'>Row</div>",
         )
-        .sanitized;
+            .sanitized;
 
         assert!(sanitized.contains("display:flex"));
         assert!(sanitized.contains("display:block"));
@@ -1886,7 +2025,7 @@ mod tests {
              <div style='margin:0 auto;max-width:600px;overflow:visible'>b</div>\
              <div style='max-width:100%'>c</div>",
         )
-        .sanitized;
+            .sanitized;
 
         assert!(sanitized.contains("max-width:600px;overflow:hidden"));
         assert!(sanitized.contains("overflow:visible"));
