@@ -36,6 +36,7 @@ pub const FORWARD: &[u8] =
 pub const CHEVRON_RIGHT: &[u8] = icon!(r#"<path d="m9 18 6-6-6-6"/>"#);
 pub const CHEVRON_LEFT: &[u8] = icon!(r#"<path d="m15 18-6-6 6-6"/>"#);
 pub const CHEVRON_DOWN: &[u8] = icon!(r#"<path d="m6 9 6 6 6-6"/>"#);
+pub const PLAY: &[u8] = icon!(r#"<path d="M8 5v14l11-7z"/>"#);
 pub const PLUS: &[u8] = icon!(r#"<path d="M5 12h14M12 5v14"/>"#);
 pub const SETTINGS: &[u8] =
     icon!(r#"<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>"#);

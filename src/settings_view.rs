@@ -9,10 +9,11 @@ use freya::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    icons::PLAY,
     pgp::KeyInfo,
     state::AppState,
     theme::{AccentColor, BackgroundHue, DARK, ThemeMode, current_palette_index, set_current},
-    widgets::divider,
+    widgets::{divider, icon},
 };
 
 const AUTO_SYNC_OPTIONS: &[(u32, &str)] = &[
@@ -1443,12 +1444,11 @@ impl Component for NotificationSoundOption {
                         event.stop_propagation();
                         crate::state::preview_notification_sound(sound);
                     })
-                    .child(
-                        label()
-                            .text("▶")
-                            .color(if selected { DARK.accent } else { DARK.muted })
-                            .font_size(11.),
-                    ),
+                    .child(icon(
+                        PLAY,
+                        14.,
+                        if selected { DARK.accent } else { DARK.muted },
+                    )),
             );
         }
 

@@ -29,12 +29,22 @@ email client built with pure Rust.
 - Rust 1.90 or later
 - A C compiler (for Skia/freya build dependencies)
 - On Linux: `dbus` package (for keyring password storage via Secret Service)
+- On Windows x86-64: the `x86_64-pc-windows-msvc` Rust toolchain and Visual Studio Build Tools with the **Desktop development with C++** workload (including the Windows SDK)
 
 ```bash
 git clone https://github.com/Zytronium/PhotonMail.git
 cd PhotonMail
 cargo run --release
 ```
+
+On Windows x86-64, use the MSVC toolchain explicitly if your default is GNU:
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-msvc
+cargo +stable-x86_64-pc-windows-msvc run --release
+```
+
+For a release build without running it, replace `run` with `build`. Freya's Skia binaries for this project are not available for `x86_64-pc-windows-gnu`; a GNU build can fall back to building Skia from source and fail with a missing `skia/DEPS` file. Select the MSVC toolchain in your IDE as well, or use `rustup override set stable-x86_64-pc-windows-msvc` in the project directory to make it the default there.
 
 ## Configuration
 
