@@ -35,10 +35,16 @@ static RE_BG_DECL: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 static RE_CSS_COLOR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)#[0-9a-f]{3,8}\b|rgba?\([^)]*\)|\b(?:black|white|navy|darkblue|midnightblue|darkslategray|darkslategrey|gray|grey)\b").unwrap()
+    Regex::new(r"(?i)#[0-9a-f]{3,8}\b|rgba?\([^)]*\)|\b(?:aqua|aliceblue|antiquewhite|beige|black|blue|brown|chocolate|coral|crimson|cyan|darkblue|darkgray|darkgreen|darkgrey|darkorange|darkred|darkslategray|darkslategrey|fuchsia|gainsboro|gold|gray|green|grey|hotpink|indigo|lightblue|lightgray|lightgrey|lime|magenta|maroon|midnightblue|navy|olive|orange|pink|purple|rebeccapurple|red|seagreen|silver|skyblue|steelblue|teal|tomato|violet|white|whitesmoke|yellow)\b").unwrap()
 });
 static RE_CSS_TEXT_COLOR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(^|[^\w-])(color\s*:\s*)([^;{}]+)").unwrap());
+static RE_FORCE_DARK_COLOR_PROPERTY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(^|[;{]\s*)(background(?:-(?:color|image))?|border(?:-(?:top|right|bottom|left))?(?:-color)?|box-shadow|outline(?:-color)?|color)(\s*:\s*)([^;}]+)").unwrap()
+});
+static RE_BGCOLOR_ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(\bbgcolor\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).unwrap()
+});
 static RE_COLOR_SCHEME_DARK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)(?:color-scheme\s*:\s*[^;"}]*\bdark\b|<meta[^>]*name=["']color-scheme["'][^>]*dark|supported-color-schemes[^>]*dark)"#).unwrap()
 });
@@ -103,16 +109,32 @@ fn parse_color(v: &str) -> Option<(u8, u8, u8)> {
     }
     if v.starts_with("rgb") {
         let inner = v.split('(').nth(1)?.split(')').next()?;
-        let nums: Vec<f32> = inner
+        let components: Vec<_> = inner
             .split(|c: char| c == ',' || c == ' ' || c == '/')
-            .filter(|t| !t.is_empty())
-            .filter_map(|t| t.trim_end_matches('%').parse::<f32>().ok())
+            .filter(|component| !component.is_empty())
             .collect();
-        if nums.len() >= 3 {
-            if nums.len() >= 4 && nums[3] == 0.0 {
-                return None;
+        if components.len() >= 3 {
+            let parse_channel = |component: &str| {
+                let percentage = component.ends_with('%');
+                let value = component.trim_end_matches('%').parse::<f32>().ok()?;
+                let value = if percentage { value * 2.55 } else { value };
+                Some(value.clamp(0.0, 255.0).round() as u8)
+            };
+            if let Some(alpha) = components.get(3) {
+                let percentage = alpha.ends_with('%');
+                let value = alpha.trim_end_matches('%').parse::<f32>().ok()?;
+                if (if percentage { value / 100.0 } else { value }) <= 0.0 {
+                    return None;
+                }
             }
-            return Some((nums[0] as u8, nums[1] as u8, nums[2] as u8));
+            if let (Some(red), Some(green), Some(blue)) = (
+                parse_channel(components[0]),
+                parse_channel(components[1]),
+                parse_channel(components[2]),
+            ) {
+                return Some((red, green, blue));
+            }
+            return None;
         }
         return None;
     }
@@ -123,6 +145,44 @@ fn parse_color(v: &str) -> Option<(u8, u8, u8)> {
         "darkblue" => Some((0, 0, 139)),
         "midnightblue" => Some((25, 25, 112)),
         "darkslategray" | "darkslategrey" => Some((47, 79, 79)),
+        "darkgray" | "darkgrey" => Some((169, 169, 169)),
+        "lightgray" | "lightgrey" => Some((211, 211, 211)),
+        "blue" => Some((0, 0, 255)),
+        "green" => Some((0, 128, 0)),
+        "red" => Some((255, 0, 0)),
+        "yellow" => Some((255, 255, 0)),
+        "aqua" | "cyan" => Some((0, 255, 255)),
+        "fuchsia" | "magenta" => Some((255, 0, 255)),
+        "lime" => Some((0, 255, 0)),
+        "maroon" => Some((128, 0, 0)),
+        "olive" => Some((128, 128, 0)),
+        "orange" => Some((255, 165, 0)),
+        "purple" => Some((128, 0, 128)),
+        "silver" => Some((192, 192, 192)),
+        "teal" => Some((0, 128, 128)),
+        "pink" => Some((255, 192, 203)),
+        "brown" => Some((165, 42, 42)),
+        "gold" => Some((255, 215, 0)),
+        "coral" => Some((255, 127, 80)),
+        "violet" => Some((238, 130, 238)),
+        "indigo" => Some((75, 0, 130)),
+        "lightblue" => Some((173, 216, 230)),
+        "darkred" => Some((139, 0, 0)),
+        "darkgreen" => Some((0, 100, 0)),
+        "darkorange" => Some((255, 140, 0)),
+        "crimson" => Some((220, 20, 60)),
+        "tomato" => Some((255, 99, 71)),
+        "hotpink" => Some((255, 105, 180)),
+        "beige" => Some((245, 245, 220)),
+        "chocolate" => Some((210, 105, 30)),
+        "aliceblue" => Some((240, 248, 255)),
+        "antiquewhite" => Some((250, 235, 215)),
+        "gainsboro" => Some((220, 220, 220)),
+        "seagreen" => Some((46, 139, 87)),
+        "skyblue" => Some((135, 206, 235)),
+        "steelblue" => Some((70, 130, 180)),
+        "whitesmoke" => Some((245, 245, 245)),
+        "rebeccapurple" => Some((102, 51, 153)),
         "gray" | "grey" => Some((128, 128, 128)),
         _ => None,
     }
@@ -283,6 +343,157 @@ fn adjust_email_text_colors(html: &str, lighten: bool) -> String {
         .into_owned()
 }
 
+#[derive(Clone, Copy)]
+enum DarkColorRole {
+    Text,
+    Surface,
+}
+
+fn rgb_to_hsl((red, green, blue): (u8, u8, u8)) -> (f32, f32, f32) {
+    let red = red as f32 / 255.0;
+    let green = green as f32 / 255.0;
+    let blue = blue as f32 / 255.0;
+    let maximum = red.max(green).max(blue);
+    let minimum = red.min(green).min(blue);
+    let delta = maximum - minimum;
+    let lightness = (maximum + minimum) / 2.0;
+    if delta == 0.0 {
+        return (0.0, 0.0, lightness);
+    }
+
+    let saturation = delta / (1.0 - (2.0 * lightness - 1.0).abs());
+    let hue = if maximum == red {
+        60.0 * (((green - blue) / delta).rem_euclid(6.0))
+    } else if maximum == green {
+        60.0 * ((blue - red) / delta + 2.0)
+    } else {
+        60.0 * ((red - green) / delta + 4.0)
+    };
+    (hue, saturation, lightness)
+}
+
+fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> (u8, u8, u8) {
+    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
+    let hue_section = hue / 60.0;
+    let second_component = chroma * (1.0 - (hue_section.rem_euclid(2.0) - 1.0).abs());
+    let (red, green, blue) = match hue_section as u8 {
+        0 => (chroma, second_component, 0.0),
+        1 => (second_component, chroma, 0.0),
+        2 => (0.0, chroma, second_component),
+        3 => (0.0, second_component, chroma),
+        4 => (second_component, 0.0, chroma),
+        _ => (chroma, 0.0, second_component),
+    };
+    let match_value = lightness - chroma / 2.0;
+    let to_channel = |value: f32| ((value + match_value) * 255.0).round() as u8;
+    (to_channel(red), to_channel(green), to_channel(blue))
+}
+
+fn force_dark_color(color: (u8, u8, u8), role: DarkColorRole) -> Option<(u8, u8, u8)> {
+    let current_luminance = luminance(color);
+    let target_luminance = match role {
+        DarkColorRole::Surface if current_luminance > 0.55 => 0.18,
+        DarkColorRole::Text if current_luminance < 0.45 => 0.82,
+        _ => return None,
+    };
+
+    let (hue, saturation, lightness) = rgb_to_hsl(color);
+    let (mut lower, mut upper) = if target_luminance < current_luminance {
+        (0.0, lightness)
+    } else {
+        (lightness, 1.0)
+    };
+    for _ in 0..16 {
+        let candidate = (lower + upper) / 2.0;
+        if luminance(hsl_to_rgb(hue, saturation, candidate)) < target_luminance {
+            lower = candidate;
+        } else {
+            upper = candidate;
+        }
+    }
+    Some(hsl_to_rgb(hue, saturation, (lower + upper) / 2.0))
+}
+
+fn css_color_alpha(value: &str) -> Option<String> {
+    if let Some(hex) = value.trim().strip_prefix('#') {
+        return match hex.len() {
+            4 => hex.chars().nth(3).map(|alpha| format!("{alpha}{alpha}")),
+            8 => Some(hex[6..8].to_string()),
+            _ => None,
+        };
+    }
+
+    let inner = value.split_once('(')?.1.split_once(')')?.0;
+    let components: Vec<_> = inner
+        .split(|character: char| character == ',' || character == '/' || character.is_whitespace())
+        .filter(|component| !component.is_empty())
+        .collect();
+    components.get(3).map(|alpha| alpha.to_string())
+}
+
+fn transform_css_color_tokens(value: &str, role: DarkColorRole) -> String {
+    RE_CSS_COLOR
+        .replace_all(value, |captures: &regex::Captures<'_>| {
+            let original = &captures[0];
+            let Some(replacement) = parse_color(original).and_then(|color| force_dark_color(color, role)) else {
+                return original.to_string();
+            };
+            let (red, green, blue) = replacement;
+            if let Some(alpha) = css_color_alpha(original) {
+                format!("rgba({red}, {green}, {blue}, {alpha})")
+            } else {
+                format!("#{red:02x}{green:02x}{blue:02x}")
+            }
+        })
+        .into_owned()
+}
+
+fn force_dark_css_colors(css: &str) -> String {
+    RE_FORCE_DARK_COLOR_PROPERTY
+        .replace_all(css, |captures: &regex::Captures<'_>| {
+            let role = if captures[2].eq_ignore_ascii_case("color") {
+                DarkColorRole::Text
+            } else {
+                DarkColorRole::Surface
+            };
+            format!(
+                "{}{}{}{}",
+                &captures[1],
+                &captures[2],
+                &captures[3],
+                transform_css_color_tokens(&captures[4], role)
+            )
+        })
+        .into_owned()
+}
+
+fn force_dark_email_colors(html: &str) -> String {
+    let styled_blocks = RE_STYLE_BLOCK.replace_all(html, |captures: &regex::Captures<'_>| {
+        format!("<style>{}</style>", force_dark_css_colors(&captures[1]))
+    });
+    let styled_attributes = RE_STYLE_ATTRIBUTE.replace_all(&styled_blocks, |captures: &regex::Captures<'_>| {
+        format!("style=\"{}\"", force_dark_css_colors(&captures[1]))
+    });
+    RE_BGCOLOR_ATTRIBUTE
+        .replace_all(&styled_attributes, |captures: &regex::Captures<'_>| {
+            let (value, quote) = if let Some(value) = captures.get(2) {
+                (value.as_str(), "\"")
+            } else if let Some(value) = captures.get(3) {
+                (value.as_str(), "'")
+            } else if let Some(value) = captures.get(4) {
+                (value.as_str(), "")
+            } else {
+                return captures[0].to_string();
+            };
+            format!(
+                "{}{quote}{}{quote}",
+                &captures[1],
+                transform_css_color_tokens(value, DarkColorRole::Surface)
+            )
+        })
+        .into_owned()
+}
+
 /// Analyze an HTML body and return a sanitized version plus privacy warnings.
 #[derive(Clone, Default, PartialEq)]
 pub struct HtmlAnalysis {
@@ -304,7 +515,7 @@ pub fn sanitize_html(html: &str) -> HtmlAnalysis {
 }
 
 fn sanitize_html_for_theme(html: &str, theme: ThemeMode) -> HtmlAnalysis {
-    sanitize_html_with_policy_and_theme(html, false, false, theme)
+    sanitize_html_with_policy_and_theme(html, false, false, theme, false)
 }
 
 fn sanitize_html_with_policy(
@@ -312,7 +523,13 @@ fn sanitize_html_with_policy(
     allow_remote: bool,
     allow_tracking_pixels: bool,
 ) -> HtmlAnalysis {
-    sanitize_html_with_policy_and_theme(html, allow_remote, allow_tracking_pixels, ThemeMode::Dark)
+    sanitize_html_with_policy_and_theme(
+        html,
+        allow_remote,
+        allow_tracking_pixels,
+        ThemeMode::Dark,
+        false,
+    )
 }
 
 fn sanitize_html_with_policy_and_theme(
@@ -320,45 +537,61 @@ fn sanitize_html_with_policy_and_theme(
     allow_remote: bool,
     allow_tracking_pixels: bool,
     theme: ThemeMode,
+    force_dark_email_rendering: bool,
 ) -> HtmlAnalysis {
     let (mut result, remote_resources_blocked, tracking_pixels_blocked) =
         sanitize_fragment(html, allow_remote, allow_tracking_pixels, true);
 
     // Ammonia parses a fragment using the HTML5 parsing algorithm, so document
     // wrapper casing and doctype placement no longer affect style insertion.
-    let has_background = has_authored_background(html);
-    let has_dark_color_scheme = RE_COLOR_SCHEME_DARK.is_match(html);
-    let adjust_text =
-        !has_background && (!has_dark_color_scheme || matches!(theme, ThemeMode::Light));
-    let style = if adjust_text {
-        let (default_color, lighten) = match theme {
-            ThemeMode::Light => ("#20222b", false),
-            ThemeMode::Dark | ThemeMode::Black => ("#e5e7eb", true),
+    let style = if force_dark_email_rendering {
+        result = force_dark_email_colors(&result);
+        let page_background = if matches!(theme, ThemeMode::Light) || has_authored_background(html) {
+            "background:#303238;"
+        } else {
+            ""
         };
-        result = adjust_email_text_colors(&result, lighten);
-        format!(
-            "<style>html,body{{color:{default_color}!important}}a{{cursor:pointer!important}}</style>"
-        )
-    } else {
+        result.insert_str(
+            0,
+            &format!("<style>html,body{{{page_background}color:#e5e7eb}}</style>"),
+        );
         "<style>a{cursor:pointer!important}</style>".to_string()
-    };
-    // Text that will not be rendered in the theme's light color (white-ish in the
-    // dark themes) needs a white surface behind it. Backgroundless messages were
-    // just recolored for the theme, so they only need it in the light theme, where
-    // their text was darkened. Messages with some authored background keep their
-    // text colors, so, like in other email clients, the page canvas behind them is
-    // white unless the message paints the whole page dark itself (or opts in to
-    // dark mode). Colored header bars or inner tables do not count as that. The rule is not `!important` and goes first, so any
-    // background the email sets on html/body overrides it.
-    let on_dark_theme = matches!(theme, ThemeMode::Dark | ThemeMode::Black);
-    let needs_white_surface = if on_dark_theme {
-        has_background && !has_dark_color_scheme && !paints_dark_page_background(html)
     } else {
-        !has_background || !uses_light_text(&result)
+        let has_background = has_authored_background(html);
+        let has_dark_color_scheme = RE_COLOR_SCHEME_DARK.is_match(html);
+        let adjust_text =
+            !has_background && (!has_dark_color_scheme || matches!(theme, ThemeMode::Light));
+        let style = if adjust_text {
+            let (default_color, lighten) = match theme {
+                ThemeMode::Light => ("#20222b", false),
+                ThemeMode::Dark | ThemeMode::Black => ("#e5e7eb", true),
+            };
+            result = adjust_email_text_colors(&result, lighten);
+            format!(
+                "<style>html,body{{color:{default_color}!important}}a{{cursor:pointer!important}}</style>"
+            )
+        } else {
+            "<style>a{cursor:pointer!important}</style>".to_string()
+        };
+        // Text that will not be rendered in the theme's light color (white-ish in the
+        // dark themes) needs a white surface behind it. Backgroundless messages were
+        // just recolored for the theme, so they only need it in the light theme, where
+        // their text was darkened. Messages with some authored background keep their
+        // text colors, so, like in other email clients, the page canvas behind them is
+        // white unless the message paints the whole page dark itself (or opts in to
+        // dark mode). Colored header bars or inner tables do not count as that. The rule is not `!important` and goes first, so any
+        // background the email sets on html/body overrides it.
+        let on_dark_theme = matches!(theme, ThemeMode::Dark | ThemeMode::Black);
+        let needs_white_surface = if on_dark_theme {
+            has_background && !has_dark_color_scheme && !paints_dark_page_background(html)
+        } else {
+            !has_background || !uses_light_text(&result)
+        };
+        if needs_white_surface {
+            result.insert_str(0, "<style>html,body{background:#fff}</style>");
+        }
+        style
     };
-    if needs_white_surface {
-        result.insert_str(0, "<style>html,body{background:#fff}</style>");
-    }
     // Blitz applies the browser default `border-spacing: 2px` to every table, and
     // does not map `cellspacing="0"` onto it. Email layouts nest tables many levels
     // deep, so the spacing accumulates into a visible shift and overflow. Start from
@@ -1166,8 +1399,14 @@ impl Component for SecureHtmlViewer {
         let html_for_analysis = html.clone();
         let state_for_analysis = state;
         let analysis = use_memo(move || {
-            let theme = state_for_analysis.settings.read().theme;
-            sanitize_html_with_policy_and_theme(&html_for_analysis, false, false, theme)
+            let settings = state_for_analysis.settings.read();
+            sanitize_html_with_policy_and_theme(
+                &html_for_analysis,
+                false,
+                false,
+                settings.theme,
+                settings.force_dark_email_rendering,
+            )
         });
         let settings = state.settings.read();
         let allow_remote = !settings.block_remote_images || *remote_content_allowed.read();
@@ -1916,6 +2155,67 @@ mod tests {
         assert!(sanitized.contains("color:#222"), "{sanitized}");
         assert!(!sanitized.contains("html,body{color:"), "{sanitized}");
         assert!(!sanitized.contains("filter:invert"), "{sanitized}");
+    }
+
+    #[test]
+    fn forced_dark_mode_recolors_surfaces_and_text_without_inverting_images_or_dark_designs() {
+        let sanitized = sanitize_html_with_policy_and_theme(
+            concat!(
+                "<style>body{background:#fff}.copy{color:#111}.card{background:#101010;color:#f8f8f8}</style>",
+                "<body bgcolor='white'><table bgcolor='white'><tr><td class='copy'>Text</td></tr></table>",
+                "<div class='card'>Dark design</div>",
+                "<span style='background-color:rgb(100%, 100%, 100%);color:rgba(0, 0, 0, .5)'>Colors</span>",
+                "<img src='https://images.example.test/photo.png'></body>"
+            ),
+            false,
+            false,
+            ThemeMode::Light,
+            true,
+        )
+        .sanitized;
+
+        assert!(sanitized.contains("background:#2d2d2d"), "{sanitized}");
+        assert!(sanitized.contains("bgcolor=\"#2d2d2d\""), "{sanitized}");
+        assert!(sanitized.contains("color:#d2d2d2"), "{sanitized}");
+        assert!(sanitized.contains("background:#101010"), "{sanitized}");
+        assert!(sanitized.contains("color:#f8f8f8"), "{sanitized}");
+        assert!(sanitized.contains("rgba(210, 210, 210, .5)"), "{sanitized}");
+        assert!(sanitized.contains("data-photon-remote-src=\"https://images.example.test/photo.png\""));
+        assert!(!sanitized.contains("filter:invert"), "{sanitized}");
+
+        assert_eq!(
+            force_dark_color((255, 255, 255), DarkColorRole::Surface),
+            Some((45, 45, 45))
+        );
+        let remapped_red = force_dark_color((255, 0, 0), DarkColorRole::Text).unwrap();
+        assert!(remapped_red.0 > remapped_red.1);
+        assert_eq!(remapped_red.1, remapped_red.2);
+    }
+
+    #[test]
+    fn forced_dark_mode_only_adds_a_page_background_for_backgroundless_emails_in_light_theme() {
+        for theme in [ThemeMode::Dark, ThemeMode::Black] {
+            let sanitized = sanitize_html_with_policy_and_theme(
+                "<p>Backgroundless message</p>",
+                false,
+                false,
+                theme,
+                true,
+            )
+            .sanitized;
+
+            assert!(!sanitized.contains("html,body{background:"), "{sanitized}");
+        }
+
+        let sanitized = sanitize_html_with_policy_and_theme(
+            "<p>Backgroundless message</p>",
+            false,
+            false,
+            ThemeMode::Light,
+            true,
+        )
+        .sanitized;
+        assert!(sanitized.contains("html,body{background:#303238;color:#e5e7eb}"), "{sanitized}");
     }
 
     #[test]

@@ -122,6 +122,7 @@ pub struct AppSettings {
     pub block_tracking_pixels: bool,
     pub block_remote_images: bool,
     pub show_gravatar: bool,
+    pub force_dark_email_rendering: bool,
     pub minimize_to_tray_on_close: bool,
     pub run_on_startup: bool,
     pub grain_texture_strength: f32,
@@ -146,6 +147,7 @@ impl Default for AppSettings {
             block_tracking_pixels: true,
             block_remote_images: true,
             show_gravatar: false,
+            force_dark_email_rendering: false,
             minimize_to_tray_on_close: true,
             run_on_startup: false,
             grain_texture_strength: 1.0,
@@ -450,6 +452,20 @@ impl Component for PreferencesView {
                 "Adjust the interface grain intensity multiplier from 0× to 2×.",
             ),
             grain_strength_slider(state, settings.grain_texture_strength),
+            toggle_row(
+                "Force dark mode for emails",
+                "Darken light surfaces and lighten dark text while preserving hues; images are unchanged.",
+                settings.force_dark_email_rendering,
+                EventHandler::new({
+                    let mut state = state;
+                    move |_| {
+                        state.update_settings(|settings| {
+                            settings.force_dark_email_rendering =
+                                !settings.force_dark_email_rendering;
+                        });
+                    }
+                }),
+            ),
             section_title("Privacy"),
             toggle_row(
                 "Block tracking pixels",
@@ -1632,12 +1648,14 @@ mod tests {
     #[test]
     fn appearance_settings_parse_and_recover_invalid_values() {
         let selected = AppSettings::parse(
-            br#"{"theme":"light","accent_color":"cyan","background_hue":"blue","background_intensity":42}"#,
+            br#"{"theme":"light","accent_color":"cyan","background_hue":"blue","background_intensity":42,"force_dark_email_rendering":true}"#,
         );
         assert_eq!(selected.theme, ThemeMode::Light);
         assert_eq!(selected.accent_color, AccentColor::Cyan);
         assert_eq!(selected.background_hue, BackgroundHue::Blue);
         assert_eq!(selected.background_intensity, 42);
+        assert!(selected.force_dark_email_rendering);
+        assert!(!AppSettings::parse(br#"{}"#).force_dark_email_rendering);
 
         let invalid = AppSettings::parse(
             br#"{"theme":"unknown","accent_color":false,"background_hue":"invalid","background_intensity":101}"#,
@@ -1811,6 +1829,7 @@ mod tests {
         let mut settings = AppSettings::default();
         settings.auto_sync_seconds = 15;
         settings.show_gravatar = true;
+        settings.force_dark_email_rendering = true;
         settings.save_to_path(&path).unwrap();
         assert_eq!(AppSettings::load_from_path(&path), settings);
 
