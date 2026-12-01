@@ -25,6 +25,34 @@ pub enum View {
     EditAccount(usize),
 }
 
+impl View {
+    pub fn is_full_page(self) -> bool {
+        matches!(
+            self,
+            Self::Preferences | Self::Settings(_) | Self::AddAccount | Self::EditAccount(_)
+        )
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::View;
+
+    #[test]
+    fn settings_and_account_views_use_the_full_page() {
+        assert!(View::Preferences.is_full_page());
+        assert!(View::Settings(0).is_full_page());
+        assert!(View::AddAccount.is_full_page());
+        assert!(View::EditAccount(0).is_full_page());
+    }
+
+    #[test]
+    fn mail_and_compose_keep_the_three_pane_layout() {
+        assert!(!View::Mail.is_full_page());
+        assert!(!View::Compose.is_full_page());
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NotificationTarget {
     account: usize,

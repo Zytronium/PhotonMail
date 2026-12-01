@@ -229,6 +229,30 @@ fn app() -> impl IntoElement {
         })
     };
 
+    let view = *state.view.read();
+    let show_full_page = view.is_full_page();
+    let mut panes = rect()
+        .horizontal()
+        .content(Content::Flex)
+        .width(Size::fill())
+        .height(Size::fill())
+        .child(Sidebar { state })
+        .child(PaneDivider {
+            state,
+            target: DividerTarget::Sidebar,
+        });
+    if show_full_page {
+        panes = panes.child(Reader { state });
+    } else {
+        panes = panes
+            .child(MessageList { state })
+            .child(PaneDivider {
+                state,
+                target: DividerTarget::MessageList,
+            })
+            .child(Reader { state });
+    }
+
     rect()
         .expanded()
         .background(DARK.bg)
@@ -304,24 +328,7 @@ fn app() -> impl IntoElement {
                         )
                 }))
         }))
-        .child(
-            rect()
-                .horizontal()
-                .content(Content::Flex)
-                .width(Size::fill())
-                .height(Size::fill())
-                .child(Sidebar { state })
-                .child(PaneDivider {
-                    state,
-                    target: DividerTarget::Sidebar,
-                })
-                .child(MessageList { state })
-                .child(PaneDivider {
-                    state,
-                    target: DividerTarget::MessageList,
-                })
-                .child(Reader { state }),
-        )
+        .child(panes)
         .maybe_child(show_link_dialog.then(|| {
             // Manual overlay using the same approach as freya-components' PopupBackground
             // but with our own dark theme styling.

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     pgp::KeyInfo,
     state::AppState,
-    theme::{AccentColor, BackgroundHue, DARK, ThemeMode, set_current},
+    theme::{AccentColor, BackgroundHue, DARK, ThemeMode, current_palette_index, set_current},
     widgets::divider,
 };
 
@@ -104,7 +104,7 @@ pub const NOTIFICATION_SOUND_OPTIONS: &[(NotificationSound, &str)] = &[
 ];
 
 const NOTIFICATION_SOUND_OPTION_HEIGHT: f32 = 34.;
-const LONG_NOTIFICATION_SOUND_OPTION_HEIGHT: f32 = 48.;
+const LONG_NOTIFICATION_SOUND_OPTION_HEIGHT: f32 = 60.;
 const DEFAULT_BACKGROUND_INTENSITY: u8 = 15;
 
 fn notification_sound_option_height(sound: NotificationSound) -> f32 {
@@ -444,6 +444,11 @@ impl Component for PreferencesView {
                 "Adjust the saturation of the selected background hue.",
             ),
             background_intensity_slider(state, settings.background_intensity),
+            setting_label(
+                "Grain UI texture strength",
+                "Adjust the interface grain intensity multiplier from 0× to 2×.",
+            ),
+            grain_strength_slider(state, settings.grain_texture_strength),
             section_title("Privacy"),
             toggle_row(
                 "Block tracking pixels",
@@ -489,56 +494,11 @@ impl Component for PreferencesView {
                 "OpenPGP private keys",
                 "Import an ASCII-armored or binary private key. Key material is kept in the OS keyring.",
             ),
-            rect()
-                .width(Size::fill())
-                .child(OpenPgpKeySettings {
-                    state,
-                    keys: settings.openpgp_keys.clone(),
-                }),
-            section_title("General"),
-            toggle_row(
-                "Hide to system tray on close",
-                "Keep Photon Mail running in the system tray when the window is closed.",
-                settings.minimize_to_tray_on_close,
-                EventHandler::new({
-                    let mut state = state;
-                    move |_| {
-                        state.update_settings(|settings| {
-                            settings.minimize_to_tray_on_close =
-                                !settings.minimize_to_tray_on_close;
-                        });
-                    }
-                }),
-            ),
-            toggle_row(
-                "Run on startup",
-                "Start Photon Mail automatically when you sign in.",
-                settings.run_on_startup,
-                EventHandler::new({
-                    let mut state = state;
-                    move |_| {
-                        state.update_settings(|settings| {
-                            settings.run_on_startup = !settings.run_on_startup;
-                        });
-                    }
-                }),
-            ),
-            setting_label(
-                "Grain UI texture strength",
-                "Adjust the interface grain intensity multiplier from 0× to 2×.",
-            ),
-            grain_strength_slider(state, settings.grain_texture_strength),
-            section_title("Sync"),
-            setting_label(
-                "Automatically sync",
-                "Choose how often Photon Mail checks every account. iCloud scheduled syncs won't run more often than every five minutes.",
-            ),
-            option_picker(
+            rect().width(Size::fill()).child(OpenPgpKeySettings {
                 state,
-                settings.auto_sync_seconds,
-                AUTO_SYNC_OPTIONS,
-                set_auto_sync,
-            ),
+                keys: settings.openpgp_keys.clone(),
+                palette_index: current_palette_index(),
+            }),
             section_title("Notifications"),
             toggle_row(
                 "Send desktop notifications",
@@ -626,8 +586,6 @@ impl Component for PreferencesView {
                 );
             }
         }
-        rows.push(email_signature_rows);
-
         rows.extend([
             notification_sound_row(
                 state,
@@ -654,6 +612,47 @@ impl Component for PreferencesView {
                 settings.undo_send_seconds,
                 &[(0, "Off"), (5, "5 sec"), (10, "10 sec"), (15, "15 sec")],
                 set_undo_send,
+            ),
+            email_signature_rows,
+        ]);
+        rows.extend([
+            section_title("General"),
+            setting_label(
+                "Automatically sync",
+                "Choose how often Photon Mail checks every account. iCloud scheduled syncs won't run more often than every five minutes.",
+            ),
+            option_picker(
+                state,
+                settings.auto_sync_seconds,
+                AUTO_SYNC_OPTIONS,
+                set_auto_sync,
+            ),
+            toggle_row(
+                "Hide to system tray on close",
+                "Keep Photon Mail running in the system tray when the window is closed.",
+                settings.minimize_to_tray_on_close,
+                EventHandler::new({
+                    let mut state = state;
+                    move |_| {
+                        state.update_settings(|settings| {
+                            settings.minimize_to_tray_on_close =
+                                !settings.minimize_to_tray_on_close;
+                        });
+                    }
+                }),
+            ),
+            toggle_row(
+                "Run on startup",
+                "Start Photon Mail automatically when you sign in.",
+                settings.run_on_startup,
+                EventHandler::new({
+                    let mut state = state;
+                    move |_| {
+                        state.update_settings(|settings| {
+                            settings.run_on_startup = !settings.run_on_startup;
+                        });
+                    }
+                }),
             ),
         ]);
 
@@ -705,6 +704,7 @@ impl Component for PreferencesView {
 struct OpenPgpKeySettings {
     state: AppState,
     keys: Vec<KeyInfo>,
+    palette_index: usize,
 }
 
 impl Component for OpenPgpKeySettings {
@@ -728,7 +728,8 @@ impl Component for OpenPgpKeySettings {
                         rect()
                             .padding((5., 8., 5., 8.))
                             .corner_radius(6.)
-                            .background(Color::from(DARK.panel))
+                            .background(DARK.panel)
+                            .border(Border::new().fill(DARK.divider).width(1.))
                             .cursor(freya::winit::window::CursorIcon::Pointer)
                             .on_press(EventHandler::new({
                                 let state = self.state;
@@ -756,7 +757,8 @@ impl Component for OpenPgpKeySettings {
             .width(Size::px(100.))
             .padding((6., 10., 6., 10.))
             .corner_radius(6.)
-            .background(Color::from(DARK.panel))
+            .background(DARK.panel)
+            .border(Border::new().fill(DARK.divider).width(1.))
             .cursor(freya::winit::window::CursorIcon::Pointer)
             .on_press(EventHandler::new({
                 let state = self.state;
@@ -1301,7 +1303,7 @@ fn notification_sound_row(
     let mut toggle_show_menu = show_menu.clone();
     let toggle_menu = EventHandler::new(move |_| toggle_show_menu.set(!toggle_show_menu()));
     let mut selector = rect()
-        .width(Size::flex(0.5))
+        .width(Size::px(160.))
         .height(Size::px(36.))
         .padding((0., 8., 0., 10.))
         .corner_radius(6.)
@@ -1416,7 +1418,6 @@ impl Component for NotificationSoundOption {
             .width(Size::percent(100.))
             .height(Size::px(notification_sound_option_height(self.sound)))
             .padding((0., 12., 0., 0.))
-            .corner_radius(4.)
             .background(background)
             .horizontal()
             .content(Content::Flex)
@@ -1458,7 +1459,13 @@ impl Component for NotificationSoundOption {
                 .main_align(Alignment::End)
                 .child(
                     label()
-                        .text(self.title)
+                        .text(
+                            if self.sound == NotificationSound::WhyThePhotonWouldYouUseThisSound {
+                                "Why the photon\nwould you use\nthis sound"
+                            } else {
+                                self.title
+                            },
+                        )
                         .color(if selected { DARK.accent } else { DARK.text })
                         .font_size(13.),
                 ),
