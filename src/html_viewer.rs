@@ -25,6 +25,7 @@ use url::Url;
 
 use crate::grain;
 use crate::icons::INFO;
+use crate::link_safety::{self, Concern};
 use crate::state::AppState;
 use crate::theme::{DARK, ThemeMode};
 use crate::widgets::{QuoteToggle, icon};
@@ -291,6 +292,8 @@ pub struct HtmlAnalysis {
     pub remote_resources_blocked: usize,
     /// Number of likely tracking-pixel image sources blocked by the active policy.
     pub tracking_pixels_blocked: usize,
+    /// Suspicious links indexed by their normalized destination URL.
+    pub suspicious_links: HashMap<String, Concern>,
 }
 
 /// Sanitize HTML content for safe rendering in an email client, blocking
@@ -365,10 +368,12 @@ fn sanitize_html_with_policy_and_theme(
     result.push_str(
         "<style>html,body{min-width:0!important}img,video{max-width:100%!important}img{height:auto!important}</style>",
     );
+    let suspicious_links = link_safety::suspicious_links(&result);
     HtmlAnalysis {
         sanitized: result,
         remote_resources_blocked,
         tracking_pixels_blocked,
+        suspicious_links,
     }
 }
 
@@ -1170,6 +1175,7 @@ impl Component for SecureHtmlViewer {
             !settings.block_tracking_pixels || *tracking_pixels_allowed.read();
         let sanitized_ref = analysis.read();
         let sanitized = sanitized_ref.sanitized.clone();
+        let suspicious_links = sanitized_ref.suspicious_links.clone();
         let tracking_pixels_blocked = if allow_tracking_pixels {
             0
         } else {
@@ -1206,8 +1212,10 @@ impl Component for SecureHtmlViewer {
             let sender_email = sender_email.clone();
             let mut dialog_url = state.link_dialog_url.clone();
             let mut dialog_sender = state.link_dialog_sender.clone();
+            let mut dialog_concern = state.link_dialog_concern.clone();
             let mut dialog_open = state.link_dialog_open.clone();
             let link_prefs = state.link_prefs.clone();
+            let suspicious_links = suspicious_links.clone();
 
             Effect::create_sync(move || {
                 let url = match handle.take_intercepted_navigation() {
@@ -1219,9 +1227,10 @@ impl Component for SecureHtmlViewer {
                     return;
                 };
 
-                // Check if we should skip the dialog
-                let prefs = link_prefs.read();
-                if prefs.should_skip(&sender_email) {
+                let concern = suspicious_links.get(&url).copied();
+                let skip_confirmation = link_prefs.read().should_skip(&sender_email);
+                if skip_confirmation && concern.is_none() {
+                    dialog_concern.set(None);
                     let _ = open::that(&url);
                     return;
                 }
@@ -1229,6 +1238,7 @@ impl Component for SecureHtmlViewer {
                 // Show the dialog via app state
                 dialog_url.set(url.clone());
                 dialog_sender.set(sender_email.clone());
+                dialog_concern.set(concern);
                 dialog_open.set(true);
             });
         });
@@ -1417,6 +1427,7 @@ impl Component for LinkConfirmDialog {
         let state = self.state;
         let url = state.link_dialog_url.read().clone();
         let sender = state.link_dialog_sender.read().clone();
+        let concern = *state.link_dialog_concern.read();
         let always_open = use_state(|| false);
         let sender_open = use_state(|| false);
 
@@ -1424,10 +1435,12 @@ impl Component for LinkConfirmDialog {
             let mut dialog_open = state.link_dialog_open.clone();
             let mut dialog_url = state.link_dialog_url.clone();
             let mut dialog_sender = state.link_dialog_sender.clone();
+            let mut dialog_concern = state.link_dialog_concern.clone();
             EventHandler::new(move |_| {
                 dialog_open.set(false);
                 dialog_url.set(String::new());
                 dialog_sender.set(String::new());
+                dialog_concern.set(None);
             })
         };
 
@@ -1437,13 +1450,14 @@ impl Component for LinkConfirmDialog {
             let mut dialog_open = state.link_dialog_open.clone();
             let mut dialog_url = state.link_dialog_url.clone();
             let mut dialog_sender = state.link_dialog_sender.clone();
+            let mut dialog_concern = state.link_dialog_concern.clone();
             let always_open = always_open.clone();
             let sender_open = sender_open.clone();
             let sender = sender.clone();
             EventHandler::new(move |_| {
                 let ao = *always_open.read();
                 let so = *sender_open.read();
-                if ao || so {
+                if concern.is_none() && (ao || so) {
                     {
                         let mut prefs = link_prefs.write();
                         if ao {
@@ -1458,6 +1472,7 @@ impl Component for LinkConfirmDialog {
                 dialog_open.set(false);
                 dialog_url.set(String::new());
                 dialog_sender.set(String::new());
+                dialog_concern.set(None);
                 if let Some(url) = safe_external_url(&url) {
                     let _ = open::that(url);
                 }
@@ -1475,7 +1490,11 @@ impl Component for LinkConfirmDialog {
             .child(
                 // Title
                 label()
-                    .text("Open External Link?")
+                    .text(if concern.is_some() {
+                        "Potentially Deceptive Link"
+                    } else {
+                        "Open External Link?"
+                    })
                     .font_size(16.)
                     .font_weight(FontWeight::BOLD)
                     .color(DARK.text),
@@ -1483,13 +1502,25 @@ impl Component for LinkConfirmDialog {
             .child(
                 // Warning message
                 label()
-                    .text(format!(
-                        "This email from {} contains an external link:",
-                        sender
-                    ))
+                    .text(if concern.is_some() {
+                        "This link has a characteristic commonly used to disguise its destination:"
+                            .to_string()
+                    } else {
+                        format!("This email from {} contains an external link:", sender)
+                    })
                     .font_size(13.)
-                    .color(DARK.muted),
+                    .color(if concern.is_some() {
+                        (255, 180, 90)
+                    } else {
+                        DARK.muted
+                    }),
             )
+            .maybe_child(concern.map(|concern| {
+                label()
+                    .text(concern.description())
+                    .font_size(12.)
+                    .color((255, 180, 90))
+            }))
             .maybe_child((!sender.trim().is_empty()).then(|| {
                 label()
                     .text("The message's From address is not authenticated.")
@@ -1505,13 +1536,12 @@ impl Component for LinkConfirmDialog {
                     .background(DARK.hover)
                     .child(label().text(url.clone()).font_size(12.).color(DARK.accent)),
             )
-            .maybe_child((!sender.trim().is_empty()).then(|| {
+            .maybe_child((concern.is_none() && !sender.trim().is_empty()).then(|| {
                 link_preference_option("Do not show again for this sender", sender_open.clone())
             }))
-            .child(link_preference_option(
-                "Do not show again (all senders)",
-                always_open.clone(),
-            ))
+            .maybe_child(concern.is_none().then(|| {
+                link_preference_option("Do not show again (all senders)", always_open.clone())
+            }))
             .child(
                 // Divider
                 rect()
@@ -1613,6 +1643,21 @@ mod tests {
         assert!(!sanitized.contains("script text"));
         assert!(!sanitized.contains("onerror"));
         assert!(!sanitized.contains("href=\"javascript:"));
+    }
+
+    #[test]
+    fn sanitized_html_preserves_warnings_for_deceptive_links() {
+        let analysis = sanitize_html(concat!(
+            "<a href='https://evil.example/login'><strong>",
+            "https://bank.example</strong></a>",
+            "<a href='https://example.com'>Read more</a>",
+        ));
+
+        assert_eq!(
+            analysis.suspicious_links.get("https://evil.example/login"),
+            Some(&Concern::DifferentSite)
+        );
+        assert_eq!(analysis.suspicious_links.len(), 1);
     }
 
     #[test]

@@ -100,6 +100,7 @@ HTML emails are sanitized before rendering:
 - `javascript:` URLs are blocked
 - Tracking pixels (1x1 images, invisible iframes, known tracking URLs) are stripped
 - External link clicks show a confirmation dialog with a "do not show again" option per sender
+- Links that embed credentials, contain hidden characters, or display a different site's URL are flagged as potentially deceptive
 
 ## License
 

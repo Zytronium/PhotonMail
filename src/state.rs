@@ -90,6 +90,7 @@ pub struct AppState {
     pub link_prefs: State<LinkPrefs>,      // "do not show again" link preferences
     pub link_dialog_url: State<String>,    // URL for the link confirmation dialog
     pub link_dialog_sender: State<String>, // Sender email for the link confirmation dialog
+    pub link_dialog_concern: State<Option<crate::link_safety::Concern>>,
     pub link_dialog_open: State<bool>,     // Whether the link confirmation dialog is visible
     pub search_query: State<String>,       // Search query for filtering messages
     pub attachment_preview_mail: State<Option<usize>>, // Mail index of the attachment being previewed
@@ -241,6 +242,7 @@ pub fn use_app_state() -> AppState {
         link_prefs: use_state(|| LinkPrefs::load_from_disk()),
         link_dialog_url: use_state(|| String::new()),
         link_dialog_sender: use_state(|| String::new()),
+        link_dialog_concern: use_state(|| None),
         link_dialog_open: use_state(|| false),
         search_query: use_state(|| String::new()),
         attachment_preview_mail: use_state(|| None),

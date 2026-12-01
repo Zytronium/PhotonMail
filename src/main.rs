@@ -7,6 +7,7 @@ mod html_viewer;
 mod icons;
 mod keyboard;
 mod link_prefs;
+mod link_safety;
 mod mail;
 mod message_list;
 mod model;

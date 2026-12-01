@@ -2,7 +2,6 @@
 
 Below is a **non-exhaustive** list of planned features for Photon Mail.
 
-- Phishing link detection
 - Smarter email dark mode rendering
 - Force dark mode email rendering setting
 - Custom labels based on filters and conditions
