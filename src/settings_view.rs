@@ -730,7 +730,7 @@ impl Component for OpenPgpKeySettings {
                             .corner_radius(6.)
                             .background(DARK.panel)
                             .border(Border::new().fill(DARK.divider).width(1.))
-                            .cursor(freya::winit::window::CursorIcon::Pointer)
+                            .cursor(CursorIcon::Pointer)
                             .on_press(EventHandler::new({
                                 let state = self.state;
                                 let busy = busy.clone();
@@ -759,7 +759,7 @@ impl Component for OpenPgpKeySettings {
             .corner_radius(6.)
             .background(DARK.panel)
             .border(Border::new().fill(DARK.divider).width(1.))
-            .cursor(freya::winit::window::CursorIcon::Pointer)
+            .cursor(CursorIcon::Pointer)
             .on_press(EventHandler::new({
                 let state = self.state;
                 let passphrase = passphrase.clone();
@@ -943,7 +943,7 @@ impl Component for SignatureSetting {
             .spacing(8.)
             .padding((4., 4., 4., 4.))
             .corner_radius(6.)
-            .cursor(freya::winit::window::CursorIcon::Pointer)
+            .cursor(CursorIcon::Pointer)
             .on_press(EventHandler::new(move |_| {
                 toggle_expanded.set(!toggle_expanded());
             }))
@@ -1019,7 +1019,7 @@ fn theme_picker(state: AppState, current: ThemeMode) -> Rect {
                         .width(1.),
                 )
                 .center()
-                .cursor(freya::winit::window::CursorIcon::Pointer)
+                .cursor(CursorIcon::Pointer)
                 .on_press(EventHandler::new(move |_| {
                     state.update_settings(|settings| settings.theme = theme);
                 }))
@@ -1060,7 +1060,7 @@ fn accent_picker(state: AppState, current: AccentColor) -> Rect {
                 .horizontal()
                 .cross_align(Alignment::Center)
                 .center()
-                .cursor(freya::winit::window::CursorIcon::Pointer)
+                .cursor(CursorIcon::Pointer)
                 .on_press(EventHandler::new(move |_| {
                     state.update_settings(|settings| settings.accent_color = accent);
                 }))
@@ -1104,7 +1104,7 @@ fn background_hue_picker(state: AppState, current: BackgroundHue) -> Rect {
                 .horizontal()
                 .cross_align(Alignment::Center)
                 .center()
-                .cursor(freya::winit::window::CursorIcon::Pointer)
+                .cursor(CursorIcon::Pointer)
                 .on_press(EventHandler::new(move |_| {
                     state.update_settings(|settings| settings.background_hue = hue);
                 }))
@@ -1238,7 +1238,7 @@ fn collapsible_section_title(
         .horizontal()
         .cross_align(Alignment::Center)
         .spacing(8.)
-        .cursor(freya::winit::window::CursorIcon::Pointer)
+        .cursor(CursorIcon::Pointer)
         .on_press(on_press)
         .child(
             label()
@@ -1266,7 +1266,7 @@ fn collapsible_setting_label(
         .horizontal()
         .cross_align(Alignment::Center)
         .spacing(8.)
-        .cursor(freya::winit::window::CursorIcon::Pointer)
+        .cursor(CursorIcon::Pointer)
         .on_press(on_press)
         .child(
             label()
@@ -1313,7 +1313,7 @@ fn notification_sound_row(
         .spacing(8.)
         .content(Content::Flex)
         .cross_align(Alignment::Center)
-        .cursor(freya::winit::window::CursorIcon::Pointer)
+        .cursor(CursorIcon::Pointer)
         .on_press(toggle_menu)
         .child(
             rect()
@@ -1424,7 +1424,7 @@ impl Component for NotificationSoundOption {
             .cross_align(Alignment::Center)
             .on_pointer_enter(move |_| hovering.set(true))
             .on_pointer_leave(move |_| hovering.set(false))
-            .cursor(freya::winit::window::CursorIcon::Pointer)
+            .cursor(CursorIcon::Pointer)
             .on_press(EventHandler::new(move |_| {
                 select_state.update_settings(|settings| settings.notification_sound = sound);
                 show_menu.set(false);
@@ -1438,7 +1438,7 @@ impl Component for NotificationSoundOption {
                     .margin((0., 6., 0., 0.))
                     .corner_radius(5.)
                     .center()
-                    .cursor(freya::winit::window::CursorIcon::Pointer)
+                    .cursor(CursorIcon::Pointer)
                     .on_press(move |event: Event<PressEventData>| {
                         event.stop_propagation();
                         crate::state::preview_notification_sound(sound);
@@ -1531,7 +1531,7 @@ fn toggle_control(enabled: bool, on_press: EventHandler<Event<PressEventData>>) 
                 .width(1.)
                 .fill(if enabled { DARK.accent } else { DARK.divider }),
         )
-        .cursor(freya::winit::window::CursorIcon::Pointer)
+        .cursor(CursorIcon::Pointer)
         .on_press(on_press);
     if enabled {
         control.child(spacer()).child(thumb())
@@ -1581,7 +1581,7 @@ fn option_button(
                 .width(1.)
                 .fill(if selected { DARK.accent } else { DARK.divider }),
         )
-        .cursor(freya::winit::window::CursorIcon::Pointer)
+        .cursor(CursorIcon::Pointer)
         .on_press(on_press)
         .child(
             label()
