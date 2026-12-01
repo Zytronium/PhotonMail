@@ -2,7 +2,6 @@
 
 Below is a **non-exhaustive** list of planned features for Photon Mail.
 
-- Encryption key support
 - Phishing link detection
 - Smarter email dark mode rendering
 - Force dark mode email rendering setting

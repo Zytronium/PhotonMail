@@ -9,6 +9,7 @@ use freya::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    pgp::KeyInfo,
     state::AppState,
     theme::{AccentColor, BackgroundHue, DARK, ThemeMode, set_current},
     widgets::divider,
@@ -125,6 +126,7 @@ pub struct AppSettings {
     pub grain_texture_strength: f32,
     pub auto_sync_seconds: u32,
     pub notifications_enabled: bool,
+    pub openpgp_keys: Vec<KeyInfo>,
     disabled_notification_accounts: HashSet<String>,
     email_signatures: HashMap<String, String>,
     pub sidebar_account_order: Vec<String>,
@@ -148,6 +150,7 @@ impl Default for AppSettings {
             grain_texture_strength: 1.0,
             auto_sync_seconds: 300,
             notifications_enabled: true,
+            openpgp_keys: Vec::new(),
             disabled_notification_accounts: HashSet::new(),
             email_signatures: HashMap::new(),
             sidebar_account_order: Vec::new(),
@@ -481,6 +484,17 @@ impl Component for PreferencesView {
                     }
                 }),
             ),
+            section_title("Encryption"),
+            setting_label(
+                "OpenPGP private keys",
+                "Import an ASCII-armored or binary private key. Key material is kept in the OS keyring.",
+            ),
+            rect()
+                .width(Size::fill())
+                .child(OpenPgpKeySettings {
+                    state,
+                    keys: settings.openpgp_keys.clone(),
+                }),
             section_title("General"),
             toggle_row(
                 "Hide to system tray on close",
@@ -685,6 +699,225 @@ impl Component for PreferencesView {
                     ),
             )
     }
+}
+
+#[derive(PartialEq)]
+struct OpenPgpKeySettings {
+    state: AppState,
+    keys: Vec<KeyInfo>,
+}
+
+impl Component for OpenPgpKeySettings {
+    fn render(&self) -> impl IntoElement {
+        let passphrase = use_state(String::new);
+        let busy = use_state(|| false);
+        let status = use_state(String::new);
+        let mut key_rows = rect().width(Size::fill()).spacing(6.);
+
+        for key in &self.keys {
+            let key_id = key.id.clone();
+            key_rows = key_rows.child(
+                rect()
+                    .key(key.id.clone())
+                    .width(Size::fill())
+                    .horizontal()
+                    .cross_align(Alignment::Center)
+                    .spacing(8.)
+                    .child(label().text(key.name.clone()).color(DARK.text))
+                    .child(
+                        rect()
+                            .padding((5., 8., 5., 8.))
+                            .corner_radius(6.)
+                            .background(Color::from(DARK.panel))
+                            .cursor(freya::winit::window::CursorIcon::Pointer)
+                            .on_press(EventHandler::new({
+                                let state = self.state;
+                                let busy = busy.clone();
+                                let status = status.clone();
+                                move |_| {
+                                    remove_openpgp_key(
+                                        state,
+                                        key_id.clone(),
+                                        busy.clone(),
+                                        status.clone(),
+                                    );
+                                }
+                            }))
+                            .child(label().text("Remove").color(DARK.text)),
+                    ),
+            );
+        }
+
+        if self.keys.is_empty() {
+            key_rows = key_rows.child(label().text("No private keys imported.").color(DARK.muted));
+        }
+
+        let import = rect()
+            .width(Size::px(100.))
+            .padding((6., 10., 6., 10.))
+            .corner_radius(6.)
+            .background(Color::from(DARK.panel))
+            .cursor(freya::winit::window::CursorIcon::Pointer)
+            .on_press(EventHandler::new({
+                let state = self.state;
+                let passphrase = passphrase.clone();
+                let busy = busy.clone();
+                let status = status.clone();
+                move |_| {
+                    import_openpgp_key(state, passphrase.clone(), busy.clone(), status.clone());
+                }
+            }))
+            .child(
+                label()
+                    .text(if *busy.read() {
+                        "Working…"
+                    } else {
+                        "Import key"
+                    })
+                    .max_lines(1)
+                    .color(DARK.text),
+            );
+
+        let status_text = status.read().clone();
+        rect()
+            .width(Size::fill())
+            .spacing(8.)
+            .child(
+                Input::new(passphrase)
+                    .placeholder("Key passphrase (optional)")
+                    .mode(InputMode::new_password())
+                    .compact()
+                    .width(Size::fill())
+                    .theme_colors(
+                        InputColorsThemePartial::new()
+                            .color(DARK.text)
+                            .placeholder_color(DARK.muted)
+                            .background(Color::from(DARK.panel))
+                            .focus_background(Color::from(DARK.panel))
+                            .border_fill(Color::from(DARK.divider))
+                            .focus_border_fill(Color::from(DARK.accent)),
+                    ),
+            )
+            .child(import)
+            .child(key_rows)
+            .child(if status_text.is_empty() {
+                label().text("").color(DARK.muted)
+            } else {
+                label().text(status_text).color(DARK.muted)
+            })
+    }
+}
+
+fn import_openpgp_key(
+    mut state: AppState,
+    mut passphrase: State<String>,
+    mut busy: State<bool>,
+    mut status: State<String>,
+) {
+    if *busy.read() {
+        return;
+    }
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Import OpenPGP private key")
+        .add_filter("OpenPGP private key", &["asc", "pgp", "gpg", "key"])
+        .pick_file()
+    else {
+        return;
+    };
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            status.set(format!("Couldn't read the key file: {error}"));
+            return;
+        }
+    };
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let passphrase_value = passphrase.read().clone();
+    passphrase.set(String::new());
+    busy.set(true);
+    status.set("Importing key into the OS keyring…".to_string());
+    let (tx, rx) = async_channel::bounded(1);
+    if let Err(error) = std::thread::Builder::new()
+        .name("photon-openpgp-import".into())
+        .spawn(move || {
+            let result = crate::pgp::import_key(&bytes, &passphrase_value, name);
+            let _ = tx.send_blocking(result);
+        })
+    {
+        busy.set(false);
+        status.set(format!("Couldn't start key import: {error}"));
+        return;
+    }
+    spawn_in_window(async move {
+        let result = rx
+            .recv()
+            .await
+            .unwrap_or_else(|error| Err(format!("Key import failed: {error}")));
+        busy.set(false);
+        match result {
+            Ok(key) => {
+                let name = key.name.clone();
+                state.update_settings(|settings| {
+                    if let Some(existing) =
+                        settings.openpgp_keys.iter_mut().find(|k| k.id == key.id)
+                    {
+                        existing.name = key.name;
+                    } else {
+                        settings.openpgp_keys.push(key);
+                    }
+                });
+                state.refresh_openpgp_bodies();
+                status.set(format!("Imported {name} and saved it in the OS keyring."));
+            }
+            Err(error) => status.set(error),
+        }
+    });
+}
+
+fn remove_openpgp_key(
+    mut state: AppState,
+    id: String,
+    mut busy: State<bool>,
+    mut status: State<String>,
+) {
+    if *busy.read() {
+        return;
+    }
+    busy.set(true);
+    status.set("Removing key from the OS keyring…".to_string());
+    let (tx, rx) = async_channel::bounded(1);
+    let removal_id = id.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("photon-openpgp-remove".into())
+        .spawn(move || {
+            let _ = tx.send_blocking(crate::pgp::remove_key(&removal_id));
+        })
+    {
+        busy.set(false);
+        status.set(format!("Couldn't start key removal: {error}"));
+        return;
+    }
+    spawn_in_window(async move {
+        let result = rx
+            .recv()
+            .await
+            .unwrap_or_else(|error| Err(format!("Key removal failed: {error}")));
+        busy.set(false);
+        match result {
+            Ok(()) => {
+                state.update_settings(|settings| {
+                    settings.openpgp_keys.retain(|key| key.id != id);
+                });
+                state.refresh_openpgp_bodies();
+                status.set("Removed the OpenPGP key.".to_string());
+            }
+            Err(error) => status.set(error),
+        }
+    });
 }
 
 #[derive(PartialEq)]

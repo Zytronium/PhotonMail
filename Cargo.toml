@@ -36,6 +36,7 @@ futures-timer = "3"
 # (needs libdbus at build time; on Arch/CachyOS the `dbus` package has it).
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 mail-parser = { version = "0.11", features = ["full_encoding"] }
+pgp = "0.21.1"
 rand = "0.9"
 roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
@@ -53,6 +54,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 dbus = "0.9"
+
+[dev-dependencies]
+rand_08 = { package = "rand", version = "0.8.6" }
 
 [patch.crates-io]
 freya-html = { path = "freya-html-patch" }

@@ -1437,6 +1437,11 @@ impl Worker {
             .collect::<Vec<_>>()
             .join(",");
         let fetched = fetch_uid(session, &allowed_set, "BODY.PEEK[]").await?;
+        let pgp_keys = tokio::task::spawn_blocking(|| {
+            crate::settings_view::AppSettings::load_from_disk().openpgp_keys
+        })
+        .await
+        .map_err(|error| format!("Couldn't read OpenPGP settings: {error}"))?;
         for fetch in &fetched {
             let Some(uid) = fetch.uid else { continue };
             let Some(body) = fetch.body() else { continue };
@@ -1446,7 +1451,11 @@ impl Worker {
                     MAX_MESSAGE_SIZE / (1024 * 1024)
                 ))
             } else {
-                Ok(parse::parse_body(body))
+                let body = body.to_vec();
+                let keys = pgp_keys.clone();
+                tokio::task::spawn_blocking(move || parse::parse_body_with_openpgp(&body, &keys))
+                    .await
+                    .map_err(|error| format!("Couldn't parse message body: {error}"))?
             };
             results.push((uid, result));
         }

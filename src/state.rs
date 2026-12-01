@@ -1267,6 +1267,34 @@ impl AppState {
         }
     }
 
+    pub fn refresh_openpgp_bodies(&mut self) {
+        let selected = *self.selected.peek();
+        let selected_message = {
+            let mut store = self.store.write();
+            for mail in &mut store.mails {
+                if !mail.body_cacheable {
+                    mail.body = BodyState::NotLoaded;
+                    mail.body_cacheable = true;
+                    mail.preview = "OpenPGP-encrypted message".to_string();
+                    mail.attachments.clear();
+                    mail.references.clear();
+                    mail.body_cache_stamp = 0;
+                }
+            }
+            selected.and_then(|index| {
+                let mail = store.mails.get_mut(index)?;
+                if mail.uid == 0 {
+                    return None;
+                }
+                mail.body = BodyState::Loading;
+                Some((mail.account, mail.folder, mail.uid))
+            })
+        };
+        if let Some((account, folder, uid)) = selected_message {
+            self.send(account, WorkerCmd::FetchBody { folder, uid });
+        }
+    }
+
     /// Save a new draft (no existing UID) to the server.
     pub fn save_new_draft(&self, account: usize, raw: String) {
         self.send(account, WorkerCmd::AppendDraft { raw });

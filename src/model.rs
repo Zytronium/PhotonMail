@@ -101,6 +101,7 @@ pub struct Mail {
     pub subject: String,
     pub preview: String,
     pub body: BodyState,
+    pub(crate) body_cacheable: bool,
     /// Attachments found in the message body.
     pub attachments: Vec<AttachmentInfo>,
     pub date: String,
@@ -115,7 +116,7 @@ pub struct Mail {
     pub references: Vec<String>,
     /// Tombstone: deleted or moved away. Kept so indices stay stable.
     pub removed: bool,
-    body_cache_stamp: u64,
+    pub(crate) body_cache_stamp: u64,
 }
 
 /// What the sidebar footer should say.
@@ -198,6 +199,7 @@ impl Store {
                     text: Arc::from(m.body),
                     source: Arc::from(&b""[..]),
                 },
+                body_cacheable: true,
                 attachments: Vec::new(),
                 date: m.date.to_string(),
                 ts: m.ts as i64,
@@ -345,6 +347,7 @@ impl Store {
                 for m in self.mails.iter_mut() {
                     if m.account == account && m.folder == folder {
                         m.body = BodyState::NotLoaded;
+                        m.body_cacheable = true;
                         m.attachments.clear();
                         m.references.clear();
                         m.body_cache_stamp = 0;
@@ -375,18 +378,23 @@ impl Store {
                             preview,
                             attachments,
                             references,
+                            cacheable,
                         }) => {
-                            let body_unsubscribe_url = if content_type == MailContentType::Html {
-                                crate::mail::parse::body_unsubscribe_url(&text)
-                            } else {
-                                None
-                            };
+                            let body_unsubscribe_url =
+                                if cacheable && content_type == MailContentType::Html {
+                                    crate::mail::parse::body_unsubscribe_url(&text)
+                                } else {
+                                    None
+                                };
                             self.body_cache_clock = self.body_cache_clock.wrapping_add(1);
                             let stamp = self.body_cache_clock;
                             let m = &mut self.mails[i];
-                            if !preview.is_empty() {
+                            if cacheable && !preview.is_empty() {
                                 m.preview = preview;
+                            } else if !cacheable {
+                                m.preview = "OpenPGP-encrypted message".to_string();
                             }
+                            m.body_cacheable = cacheable;
                             m.body = BodyState::Loaded {
                                 content_type,
                                 text,
@@ -511,6 +519,7 @@ impl Store {
             subject: row.subject,
             preview: String::new(),
             body: BodyState::NotLoaded,
+            body_cacheable: true,
             attachments: Vec::new(),
             date: fmt_date(row.ts),
             ts: row.ts,
@@ -604,6 +613,7 @@ impl Store {
                 subject: cached.subject,
                 preview: cached.preview,
                 body,
+                body_cacheable: true,
                 attachments,
                 date: cached.date,
                 ts: cached.ts,
@@ -639,7 +649,7 @@ impl Store {
                         content_type,
                         text,
                         source,
-                    } if text.len() <= body_bytes_left => {
+                    } if mail.body_cacheable && text.len() <= body_bytes_left => {
                         body_bytes_left -= text.len();
                         let source = if source.len() <= body_bytes_left {
                             body_bytes_left -= source.len();
@@ -693,13 +703,21 @@ impl Store {
                     mailing_list: mail.mailing_list,
                     unsubscribe_url: mail.unsubscribe_url.clone(),
                     subject: mail.subject.clone(),
-                    preview: mail.preview.clone(),
+                    preview: if mail.body_cacheable {
+                        mail.preview.clone()
+                    } else {
+                        "OpenPGP-encrypted message".to_string()
+                    },
                     body,
                     date: mail.date.clone(),
                     ts: mail.ts,
                     message_id: mail.message_id.clone(),
                     in_reply_to: mail.in_reply_to.clone(),
-                    references: mail.references.clone(),
+                    references: if mail.body_cacheable {
+                        mail.references.clone()
+                    } else {
+                        Vec::new()
+                    },
                 })
             })
             .collect();
@@ -741,6 +759,7 @@ impl Store {
         let mail = &mut self.mails[index];
         mail.removed = true;
         mail.body = BodyState::NotLoaded;
+        mail.body_cacheable = true;
         mail.attachments.clear();
         mail.references.clear();
         mail.body_cache_stamp = 0;
@@ -819,6 +838,7 @@ mod tests {
             preview: String::new(),
             attachments: Vec::new(),
             references: Vec::new(),
+            cacheable: true,
         }
     }
 
@@ -922,6 +942,36 @@ mod tests {
             restored.mails[0].attachments[0].data.as_deref(),
             Some(&b"data"[..])
         );
+    }
+
+    #[test]
+    fn decrypted_content_is_excluded_from_persistent_cache() {
+        let mut store = store_with_idle_account();
+        store.upsert(0, 0, row(7));
+        let mut decrypted = body("decrypted private text");
+        decrypted.preview = "decrypted private preview".to_string();
+        decrypted.source = Arc::from(&b"encrypted source"[..]);
+        decrypted.references = vec!["private-reference@example.test".to_string()];
+        decrypted.cacheable = false;
+        decrypted.attachments.push(AttachmentInfo {
+            name: "private.txt".to_string(),
+            size: 12,
+            content_type: "text/plain".to_string(),
+            data: Some(b"private data".to_vec()),
+            content_id: None,
+        });
+        store.apply(Event::Body {
+            account: 0,
+            folder: 0,
+            uid: 7,
+            result: Ok(decrypted),
+        });
+
+        let cache = store.cache_snapshot();
+        let cached = &cache.emails[0];
+        assert!(cached.body.is_none());
+        assert_eq!(cached.preview, "OpenPGP-encrypted message");
+        assert!(cached.references.is_empty());
     }
 
     #[test]

@@ -115,6 +115,8 @@ pub struct BodyData {
     pub attachments: Vec<AttachmentInfo>,
     /// Ids from the References header (angle brackets removed), oldest first.
     pub references: Vec<String>,
+    /// False for OpenPGP-protected content, which must not be written to the disk cache.
+    pub cacheable: bool,
 }
 
 /// Worker → UI.

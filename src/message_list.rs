@@ -1170,4 +1170,3 @@ mod tests {
         assert_eq!(bulk_read_action([true, false]), ("Mark read", false));
     }
 }
-

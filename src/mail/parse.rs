@@ -7,6 +7,19 @@ use mail_parser::{MessageParser, MimeHeaders, PartType};
 use super::{AttachmentInfo, BodyData};
 use crate::data::MailContentType;
 
+pub fn parse_body_with_openpgp(
+    raw: &[u8],
+    keys: &[crate::pgp::KeyInfo],
+) -> Result<BodyData, String> {
+    let Some(plaintext) = crate::pgp::decrypt_mime_body(raw, keys)? else {
+        return Ok(parse_body(raw));
+    };
+    let mut body = parse_body(&plaintext);
+    body.source = Arc::from(raw);
+    body.cacheable = false;
+    Ok(body)
+}
+
 /// Parse a full RFC 822 message into what the reader needs.
 pub fn parse_body(raw: &[u8]) -> BodyData {
     let Some(msg) = MessageParser::default().parse(raw) else {
@@ -18,6 +31,7 @@ pub fn parse_body(raw: &[u8]) -> BodyData {
             source: Arc::from(raw),
             attachments: Vec::new(),
             references: Vec::new(),
+            cacheable: true,
         };
     };
     let references = extract_references(raw);
@@ -84,6 +98,7 @@ pub fn parse_body(raw: &[u8]) -> BodyData {
             source: Arc::from(raw),
             attachments,
             references,
+            cacheable: true,
         };
     }
 
@@ -95,6 +110,7 @@ pub fn parse_body(raw: &[u8]) -> BodyData {
         source: Arc::from(raw),
         attachments,
         references,
+        cacheable: true,
     }
 }
 
