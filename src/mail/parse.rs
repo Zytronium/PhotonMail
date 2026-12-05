@@ -371,7 +371,7 @@ fn make_preview(text: &str) -> String {
 pub fn strip_html_tags(html: &str) -> String {
     let mut result = String::with_capacity(html.len());
     let mut in_tag = false;
-    let mut in_script_or_style = false;
+    let mut skipped_content_tag = None;
     let mut i = 0usize;
     let chars: Vec<char> = html.chars().collect();
     let len = chars.len();
@@ -379,14 +379,13 @@ pub fn strip_html_tags(html: &str) -> String {
     while i < len {
         let ch = chars[i];
 
-        if in_script_or_style {
-            if in_tag {
-                if ch == '>' {
-                    in_tag = false;
-                    in_script_or_style = false;
-                }
+        if let Some(tag_name) = skipped_content_tag {
+            if let Some(after_close) = closing_tag_end(&chars, i, tag_name) {
+                skipped_content_tag = None;
+                i = after_close;
+            } else {
+                i += 1;
             }
-            i += 1;
             continue;
         }
 
@@ -404,6 +403,10 @@ pub fn strip_html_tags(html: &str) -> String {
             if let Some(tag_end) = rest.find('>') {
                 let tag_content: String = rest[1..tag_end].chars().collect();
                 let tag_lower = tag_content.trim().to_lowercase();
+                let tag_name = tag_lower
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or_default();
 
                 if tag_lower == "br" || tag_lower == "br/" || tag_lower.starts_with("br ") {
                     result.push('\n');
@@ -414,9 +417,12 @@ pub fn strip_html_tags(html: &str) -> String {
                     } else if result.ends_with('\n') && !result.ends_with("\n\n") {
                         result.push('\n');
                     }
-                } else if tag_lower.starts_with("script") || tag_lower.starts_with("style") {
-                    in_script_or_style = true;
-                    in_tag = true;
+                } else if tag_name == "script" || tag_name == "style" {
+                    skipped_content_tag = Some(if tag_name == "script" {
+                        "script"
+                    } else {
+                        "style"
+                    });
                     i += 1;
                     continue;
                 } else if tag_lower.starts_with("<!--") {
@@ -492,6 +498,32 @@ pub fn strip_html_tags(html: &str) -> String {
     out.trim().to_string()
 }
 
+fn closing_tag_end(chars: &[char], start: usize, tag_name: &str) -> Option<usize> {
+    if chars.get(start) != Some(&'<') || chars.get(start + 1) != Some(&'/') {
+        return None;
+    }
+
+    let name_start = start + 2;
+    let name_end = name_start + tag_name.len();
+    let candidate = chars.get(name_start..name_end)?;
+    if !candidate
+        .iter()
+        .zip(tag_name.chars())
+        .all(|(actual, expected)| actual.eq_ignore_ascii_case(&expected))
+        || !chars
+            .get(name_end)
+            .is_some_and(|next| next.is_ascii_whitespace() || *next == '>')
+    {
+        return None;
+    }
+
+    chars
+        .iter()
+        .enumerate()
+        .skip(name_end)
+        .find_map(|(index, ch)| (*ch == '>').then_some(index + 1))
+}
+
 /// List-style date: time today, "Yesterday", "Nov 12", or "Nov 12, 2025".
 pub fn fmt_date(ts: i64) -> String {
     use chrono::{DateTime, Datelike, Local, Utc};
@@ -514,7 +546,14 @@ pub fn fmt_date(ts: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{body_unsubscribe_url, header_value, mailing_list_metadata};
+    use super::{body_unsubscribe_url, header_value, mailing_list_metadata, strip_html_tags};
+
+    #[test]
+    fn strip_html_tags_omits_style_and_script_contents() {
+        let html = "<style>body { color: red; }</style><script>alert('x')</script><p>Visible &amp; readable</p>";
+
+        assert_eq!(strip_html_tags(html), "Visible & readable");
+    }
 
     #[test]
     fn header_value_is_case_insensitive_and_unfolds_continuations() {

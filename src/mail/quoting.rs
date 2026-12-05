@@ -23,6 +23,10 @@ static RE_GMAIL_QUOTE_OPEN: LazyLock<Regex> = LazyLock::new(|| {
 /// A line of an HTML body that starts with an encoded `>` (plain-text style quoting).
 static RE_GT_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:^|<br\s*/?>|<p[^>]*>|<div[^>]*>|\n)\s*&gt;").unwrap());
+static RE_HTML_GT_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)(^|<p\b[^>]*>|<div\b[^>]*>|<br\s*/?>|\n)\s*(?:&gt;|&#x0*3e;|&#0*62;|>)\s*")
+        .unwrap()
+});
 
 /// Whether a message is an actual reply to another message.
 ///
@@ -201,6 +205,18 @@ pub fn strip_quote_chars(body: &str) -> String {
     result
 }
 
+/// Remove plain-text quote markers at the start of HTML text lines.
+pub fn strip_html_quote_chars(html: &str) -> String {
+    let mut result = html.to_string();
+    loop {
+        let stripped = RE_HTML_GT_PREFIX.replace_all(&result, "$1").into_owned();
+        if stripped == result {
+            return result;
+        }
+        result = stripped;
+    }
+}
+
 /// Check if a line looks like a reply header (e.g. "On Monday, 23 November 2026 at 12:32 PM, Sender wrote:")
 fn is_reply_header(line: &str) -> bool {
     let lower = line.to_lowercase();
@@ -342,6 +358,16 @@ mod tests {
         let body = "  > Indented quote\n  > Another line";
         let stripped = strip_quote_chars(body);
         assert_eq!(stripped, "Indented quote\nAnother line");
+    }
+
+    #[test]
+    fn test_strip_html_quote_chars_removes_encoded_and_nested_prefixes() {
+        let html = "<p>On Monday, Alice wrote:</p><p>&gt; &gt; Original</p><p>Keep > here</p>";
+
+        assert_eq!(
+            strip_html_quote_chars(html),
+            "<p>On Monday, Alice wrote:</p><p>Original</p><p>Keep > here</p>"
+        );
     }
 
     #[test]

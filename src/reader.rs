@@ -6,7 +6,7 @@ use crate::{
     account_view::{AccountSettings, AddAccountView, EditAccountView},
     compose::ComposePane,
     data::MailContentType,
-    html_viewer::SecureHtmlViewer,
+    html_viewer::{SecureHtmlViewer, attachment_image_url},
     icons::{CHEVRON_LEFT, *},
     labels_view::LabelsView,
     mail::{
@@ -19,13 +19,6 @@ use crate::{
     theme::DARK,
     widgets::{Action, IconButton, ProfileAvatar, QuoteToggle, divider, icon},
 };
-
-/// Generate a fake http URL for caching attachment image data in the ResourceCache.
-/// The Blitz HTML engine only fetches http/https URLs, so we pre-populate the cache
-/// with a fake URL and use it as the img src.
-fn attachment_image_url(mail_idx: usize, att_idx: usize) -> String {
-    format!("http://localhost/attachment/{}/{}", mail_idx, att_idx)
-}
 
 #[derive(PartialEq)]
 pub struct Reader {
@@ -360,7 +353,7 @@ impl Component for MailView {
                     let orig_message_id = m.message_id.clone();
                     let orig_in_reply_to = m.in_reply_to.clone();
                     let orig_from_name = m.from.clone();
-                    let orig_date = m.date.clone();
+                    let orig_timestamp = m.ts;
 
                     // Reply button — look up body at click time so async-loaded content is available.
                     let mut s_reply = state;
@@ -368,7 +361,7 @@ impl Component for MailView {
                     let reply_to = reply_recipient(&m);
                     let reply_subject = m.subject.clone();
                     let reply_from_name = orig_from_name.clone();
-                    let reply_date = orig_date.clone();
+                    let reply_timestamp = orig_timestamp;
                     let reply_msg_id = orig_message_id.clone();
                     let reply_in_reply = orig_in_reply_to.clone();
                     actions = actions.child(Action {
@@ -376,7 +369,7 @@ impl Component for MailView {
                         text: "Reply".to_string(),
                         color: DARK.text,
                         on_press: EventHandler::new(move |_| {
-                            let reply_body = {
+                            let (reply_body, reply_html) = {
                                 let store = s_reply.store.read();
                                 if let Some(mail) = store.mails.get(reply_mail_idx) {
                                     match &mail.body {
@@ -384,17 +377,38 @@ impl Component for MailView {
                                             text, content_type, ..
                                         } => {
                                             if *content_type == MailContentType::Html {
-                                                crate::mail::parse::strip_html_tags(text)
+                                                (
+                                                    crate::mail::parse::strip_html_tags(text),
+                                                    Some(text.to_string()),
+                                                )
                                             } else {
-                                                text.to_string()
+                                                (text.to_string(), None)
                                             }
                                         }
-                                        _ => String::new(),
+                                        _ => (String::new(), None),
                                     }
                                 } else {
-                                    String::new()
+                                    (String::new(), None)
                                 }
                             };
+                            let reply_plain = if reply_html.is_some() {
+                                crate::mail::quoting::strip_quote_chars(&reply_body)
+                            } else {
+                                reply_body.clone()
+                            };
+                            let reply_quote_html = build_reply_body_html(
+                                &reply_from_name,
+                                reply_timestamp,
+                                &reply_body,
+                                reply_html.as_deref(),
+                                reply_mail_idx,
+                            );
+                            let reply_plain_body =
+                                build_reply_body(&reply_from_name, reply_timestamp, &reply_plain);
+                            let reply_plain_preview =
+                                reply_quote_html.as_ref().map(|_| reply_plain_body.clone());
+                            let reply_quote_toggle_idx =
+                                reply_quote_html.as_ref().map(|_| reply_mail_idx);
                             let reply_refs = s_reply
                                 .store
                                 .read()
@@ -406,9 +420,14 @@ impl Component for MailView {
                                 to: reply_to.clone(),
                                 cc: String::new(),
                                 subject: subject_with_prefix("Re", &reply_subject),
-                                body: build_reply_body(&reply_from_name, &reply_date, &reply_body),
-                                html_body: None,
-                                forwarded_plain: None,
+                                body: if reply_quote_html.is_some() {
+                                    String::new()
+                                } else {
+                                    reply_plain_body.clone()
+                                },
+                                html_body: reply_quote_html,
+                                forwarded_plain: reply_plain_preview,
+                                quote_toggle_idx: reply_quote_toggle_idx,
                                 from_account: reply_account,
                                 original_message_id: reply_msg_id.clone(),
                                 original_in_reply_to: reply_in_reply.clone(),
@@ -428,7 +447,7 @@ impl Component for MailView {
                     let reply_all_cc = reply_all_cc_list(&m, &account.addr, &reply_all_to);
                     let reply_all_subject = m.subject.clone();
                     let reply_all_from_name = orig_from_name.clone();
-                    let reply_all_date = orig_date.clone();
+                    let reply_all_timestamp = orig_timestamp;
                     let reply_all_msg_id = orig_message_id.clone();
                     let reply_all_in_reply = orig_in_reply_to.clone();
                     actions = actions.child(Action {
@@ -436,7 +455,7 @@ impl Component for MailView {
                         text: "Reply all".to_string(),
                         color: DARK.text,
                         on_press: EventHandler::new(move |_| {
-                            let reply_all_body = {
+                            let (reply_all_body, reply_all_html) = {
                                 let store = s_reply_all.store.read();
                                 if let Some(mail) = store.mails.get(reply_all_mail_idx) {
                                     match &mail.body {
@@ -444,17 +463,42 @@ impl Component for MailView {
                                             text, content_type, ..
                                         } => {
                                             if *content_type == MailContentType::Html {
-                                                crate::mail::parse::strip_html_tags(text)
+                                                (
+                                                    crate::mail::parse::strip_html_tags(text),
+                                                    Some(text.to_string()),
+                                                )
                                             } else {
-                                                text.to_string()
+                                                (text.to_string(), None)
                                             }
                                         }
-                                        _ => String::new(),
+                                        _ => (String::new(), None),
                                     }
                                 } else {
-                                    String::new()
+                                    (String::new(), None)
                                 }
                             };
+                            let reply_all_plain = if reply_all_html.is_some() {
+                                crate::mail::quoting::strip_quote_chars(&reply_all_body)
+                            } else {
+                                reply_all_body.clone()
+                            };
+                            let reply_all_quote_html = build_reply_body_html(
+                                &reply_all_from_name,
+                                reply_all_timestamp,
+                                &reply_all_body,
+                                reply_all_html.as_deref(),
+                                reply_all_mail_idx,
+                            );
+                            let reply_all_plain_body = build_reply_body(
+                                &reply_all_from_name,
+                                reply_all_timestamp,
+                                &reply_all_plain,
+                            );
+                            let reply_all_plain_preview = reply_all_quote_html
+                                .as_ref()
+                                .map(|_| reply_all_plain_body.clone());
+                            let reply_all_quote_toggle_idx =
+                                reply_all_quote_html.as_ref().map(|_| reply_all_mail_idx);
                             let reply_all_refs = s_reply_all
                                 .store
                                 .read()
@@ -466,13 +510,14 @@ impl Component for MailView {
                                 to: reply_all_to.clone(),
                                 cc: reply_all_cc.clone(),
                                 subject: subject_with_prefix("Re", &reply_all_subject),
-                                body: build_reply_body(
-                                    &reply_all_from_name,
-                                    &reply_all_date,
-                                    &reply_all_body,
-                                ),
-                                html_body: None,
-                                forwarded_plain: None,
+                                body: if reply_all_quote_html.is_some() {
+                                    String::new()
+                                } else {
+                                    reply_all_plain_body.clone()
+                                },
+                                html_body: reply_all_quote_html,
+                                forwarded_plain: reply_all_plain_preview,
+                                quote_toggle_idx: reply_all_quote_toggle_idx,
                                 from_account: reply_account,
                                 original_message_id: reply_all_msg_id.clone(),
                                 original_in_reply_to: reply_all_in_reply.clone(),
@@ -534,6 +579,7 @@ impl Component for MailView {
                                 forwarded_plain: forward_html_body
                                     .as_ref()
                                     .map(|_| build_forward_body(&forward_body_text)),
+                                quote_toggle_idx: None,
                                 from_account: forward_account,
                                 original_message_id: String::new(),
                                 original_in_reply_to: String::new(),
@@ -765,14 +811,19 @@ impl Component for MailView {
                                 .then(|| quoting::prepare_html_quotes(text, expanded))
                                 .flatten()
                             {
-                                Some(html) => {
-                                    build_collapsed_html_body(state, i, html, m.from_email.clone())
-                                }
+                                Some(html) => build_collapsed_html_body(
+                                    state,
+                                    i,
+                                    html,
+                                    m.from_email.clone(),
+                                    attachments.clone(),
+                                ),
                                 None => render_full_body(
                                     text.to_string(),
                                     true,
                                     state,
                                     m.from_email.clone(),
+                                    Some((i, attachments.clone())),
                                 ),
                             }
                         }
@@ -791,7 +842,13 @@ impl Component for MailView {
                                     split.quoted_content,
                                 )
                             } else {
-                                render_full_body(text.to_string(), false, state, String::new())
+                                render_full_body(
+                                    text.to_string(),
+                                    false,
+                                    state,
+                                    String::new(),
+                                    None,
+                                )
                             }
                         }
                         BodyState::Failed(err) => rect()
@@ -932,14 +989,18 @@ fn dkim_signing_domain(value: &str) -> Option<String> {
     })
 }
 
-/// Build the quoted reply body with the original message below.
-/// Format: "On {date}, {sender} wrote:"
-fn build_reply_body(from_name: &str, date: &str, body: &str) -> String {
+/// Build the plain-text MIME alternative for a quoted reply.
+/// Format: "On {date}, {sender} wrote:" followed by `>`-prefixed lines.
+fn build_reply_body(from_name: &str, timestamp: i64, body: &str) -> String {
     if body.trim().is_empty() {
         String::new()
     } else {
         let mut quoted = String::with_capacity(body.len() + 256);
-        quoted.push_str(&format!("On {}, {} wrote:\n", date, from_name));
+        quoted.push_str(&format!(
+            "On {}, {} wrote:\n",
+            format_reply_date(timestamp),
+            from_name
+        ));
         for line in body.lines() {
             quoted.push('>');
             quoted.push_str(line);
@@ -947,6 +1008,44 @@ fn build_reply_body(from_name: &str, date: &str, body: &str) -> String {
         }
         quoted
     }
+}
+
+fn build_reply_body_html(
+    from_name: &str,
+    timestamp: i64,
+    body: &str,
+    html_body: Option<&str>,
+    mail_idx: usize,
+) -> Option<String> {
+    let quoted_content = if let Some(html) = html_body.filter(|html| !html.trim().is_empty()) {
+        let safe_html = crate::html_viewer::sanitize_forwarded_html(html);
+        quoting::strip_html_quote_chars(&safe_html)
+    } else if !body.trim().is_empty() {
+        quoting::strip_quote_chars(body)
+            .lines()
+            .map(|line| format!("<p>{}</p>", html_escape::encode_text(line)))
+            .collect::<String>()
+    } else {
+        return None;
+    };
+
+    Some(format!(
+        "<p data-photonmail-reply-quote=\"true\" data-photonmail-quote-index=\"{mail_idx}\">On {}, {} wrote:</p><blockquote style=\"margin:0 0 0 0.8ex;border-left:2px solid #ccc;padding-left:1ex\">{quoted_content}</blockquote>",
+        html_escape::encode_text(&format_reply_date(timestamp)),
+        html_escape::encode_text(from_name),
+    ))
+}
+
+fn format_reply_date(timestamp: i64) -> String {
+    use chrono::{DateTime, Local, Utc};
+
+    DateTime::<Utc>::from_timestamp(timestamp, 0)
+        .map(|utc| {
+            utc.with_timezone(&Local)
+                .format("%A, %-d %B %Y at %-I:%M %p")
+                .to_string()
+        })
+        .unwrap_or_else(|| "an unknown date and time".to_string())
 }
 
 fn subject_with_prefix(prefix: &str, subject: &str) -> String {
@@ -1016,6 +1115,7 @@ fn build_collapsed_html_body(
     mail_idx: usize,
     html: String,
     sender_email: String,
+    inline_attachments: Vec<AttachmentInfo>,
 ) -> Element {
     rect()
         .height(Size::fill())
@@ -1025,6 +1125,8 @@ fn build_collapsed_html_body(
             sender_email,
             state,
             quote_toggle_idx: Some(mail_idx),
+            inline_attachments,
+            mail_idx: Some(mail_idx),
         })
         .into()
 }
@@ -1055,6 +1157,36 @@ mod tests {
             subject_with_prefix("Fwd", "Project update"),
             "Fwd: Project update"
         );
+    }
+
+    #[test]
+    fn reply_quote_preview_has_a_collapse_target_and_no_literal_quote_prefixes() {
+        let html = build_reply_body_html("Alice", 0, ">96\n>\n>", None, 7)
+            .expect("reply content should create a quote preview");
+
+        assert!(html.contains("data-photonmail-reply-quote=\"true\""));
+        assert!(html.contains("data-photonmail-quote-index=\"7\""));
+        assert!(html.contains("<blockquote"));
+        assert!(html.contains("<p>96</p>"));
+        assert!(!html.contains("&gt;96"));
+        assert!(!html.contains("<p>>96</p>"));
+        let collapsed = quoting::prepare_html_quotes(&html, false)
+            .expect("reply quote should have a collapse anchor");
+        assert!(collapsed.contains(quoting::ANCHOR_ID));
+    }
+
+    #[test]
+    fn reply_quote_attribution_does_not_use_the_relative_yesterday_label() {
+        let timestamp = chrono::Local::now().timestamp();
+        let html = build_reply_body_html("Alice", timestamp, "Original message", None, 7)
+            .expect("reply content should create a quote preview");
+        let plain = build_reply_body("Alice", timestamp, "Original message");
+        let date = format_reply_date(timestamp);
+
+        assert!(html.contains(&format!("On {date}, Alice wrote:")));
+        assert!(plain.starts_with(&format!("On {date}, Alice wrote:")));
+        assert!(!html.contains("On Yesterday, Alice wrote:"));
+        assert!(!plain.contains("On Yesterday, Alice wrote:"));
     }
 }
 
@@ -1131,8 +1263,12 @@ fn render_full_body(
     is_html: bool,
     state: AppState,
     sender_email: String,
+    inline_images: Option<(usize, Vec<AttachmentInfo>)>,
 ) -> Element {
     if is_html {
+        let (mail_idx, inline_attachments) = inline_images
+            .map(|(mail_idx, attachments)| (Some(mail_idx), attachments))
+            .unwrap_or_default();
         rect()
             .height(Size::fill())
             .width(Size::fill())
@@ -1141,6 +1277,8 @@ fn render_full_body(
                 sender_email,
                 state,
                 quote_toggle_idx: None,
+                inline_attachments,
+                mail_idx,
             })
             .into()
     } else {

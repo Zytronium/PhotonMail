@@ -26,6 +26,7 @@ use url::Url;
 use crate::grain;
 use crate::icons::INFO;
 use crate::link_safety::{self, Concern};
+use crate::mail::AttachmentInfo;
 use crate::state::AppState;
 use crate::theme::{DARK, ThemeMode};
 use crate::widgets::{QuoteToggle, icon};
@@ -87,6 +88,11 @@ static RE_HTML_ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)(?:^|\s)([a-z_:][a-z0-9_:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
         .unwrap()
 });
+
+/// URL used for locally cached attachment bytes. The HTML renderer only loads HTTP(S) images.
+pub(crate) fn attachment_image_url(mail_idx: usize, att_idx: usize) -> String {
+    format!("http://localhost/attachment/{}/{}", mail_idx, att_idx)
+}
 
 /// Parse a CSS/HTML color into (r, g, b). Returns None for unknown / transparent values.
 fn parse_color(v: &str) -> Option<(u8, u8, u8)> {
@@ -1373,6 +1379,86 @@ fn safe_external_url(raw: &str) -> Option<String> {
     matches!(parsed.scheme(), "http" | "https" | "mailto").then(|| parsed.to_string())
 }
 
+fn normalized_content_id(value: &str) -> String {
+    let decoded = html_escape::decode_html_entities(value);
+    let value = decoded.trim();
+    let value = value
+        .get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("cid:"))
+        .map_or(value, |_| &value[4..]);
+    value
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn inline_image_attachment(attachment: &AttachmentInfo) -> Option<(&str, &[u8])> {
+    let content_id = attachment.content_id.as_deref()?;
+    if !attachment
+        .content_type
+        .to_ascii_lowercase()
+        .starts_with("image/")
+    {
+        return None;
+    }
+    Some((content_id, attachment.data.as_deref()?))
+}
+
+fn inline_attachment_urls(
+    attachments: &[AttachmentInfo],
+    mail_idx: usize,
+) -> HashMap<String, String> {
+    attachments
+        .iter()
+        .enumerate()
+        .filter_map(|(att_idx, attachment)| {
+            let (content_id, _) = inline_image_attachment(attachment)?;
+            let content_id = normalized_content_id(content_id);
+            (!content_id.is_empty()).then(|| (content_id, attachment_image_url(mail_idx, att_idx)))
+        })
+        .collect()
+}
+
+fn cache_inline_attachment_images(attachments: &[AttachmentInfo], mail_idx: usize) {
+    let cache = ResourceCache::get();
+    for (att_idx, attachment) in attachments.iter().enumerate() {
+        let Some((_, data)) = inline_image_attachment(attachment) else {
+            continue;
+        };
+        let url = Url::parse(&attachment_image_url(mail_idx, att_idx))
+            .expect("attachment image URL should be valid");
+        if cache.read(&url).is_none() {
+            cache.set(url, data.to_vec().into());
+        }
+    }
+}
+
+fn rewrite_inline_attachment_sources(html: &str, urls: &HashMap<String, String>) -> String {
+    RE_IMG_TAG
+        .replace_all(html, |captures: &regex::Captures<'_>| {
+            let image = &captures[0];
+            let source = RE_HTML_ATTRIBUTE
+                .captures_iter(image)
+                .find(|attribute| attribute[1].eq_ignore_ascii_case("src"))
+                .and_then(|attribute| {
+                    attribute
+                        .get(2)
+                        .or_else(|| attribute.get(3))
+                        .or_else(|| attribute.get(4))
+                })
+                .map(|source| normalized_content_id(source.as_str()));
+            let Some(url) = source.and_then(|source| urls.get(&source)) else {
+                return image.to_owned();
+            };
+            RE_IMG_SOURCE
+                .replace(image, format!("src=\"{url}\""))
+                .into_owned()
+        })
+        .into_owned()
+}
+
 /// A secure HTML viewer component for rendering email bodies.
 /// Wraps `HtmlViewer` with pre-sanitization, security warnings, link click interception,
 /// and pointer cursor on hover over links.
@@ -1387,6 +1473,10 @@ pub struct SecureHtmlViewer {
     /// (see `mail::quoting::prepare_html_quotes`). The native "..." button is drawn over the
     /// spacer and flips this message in `AppState::quoted_expanded`.
     pub quote_toggle_idx: Option<usize>,
+    /// MIME image parts that can be resolved from `cid:` references in this message.
+    pub inline_attachments: Vec<AttachmentInfo>,
+    /// Message index used to give cached attachment resources unique URLs.
+    pub mail_idx: Option<usize>,
 }
 
 impl Component for SecureHtmlViewer {
@@ -1395,6 +1485,8 @@ impl Component for SecureHtmlViewer {
         let sender_email = self.sender_email.clone();
         let state = self.state;
         let quote_toggle_idx = self.quote_toggle_idx;
+        let inline_attachments = self.inline_attachments.clone();
+        let mail_idx = self.mail_idx;
         let remote_content_allowed = use_state(|| false);
         let tracking_pixels_allowed = use_state(|| false);
         let mut show_privacy_explanation = use_state(|| false);
@@ -1418,13 +1510,20 @@ impl Component for SecureHtmlViewer {
         let allow_tracking_pixels =
             !settings.block_tracking_pixels || *tracking_pixels_allowed.read();
         let sanitized_ref = analysis.read();
-        let sanitized = sanitized_ref.sanitized.clone();
         let suspicious_links = sanitized_ref.suspicious_links.clone();
         let tracking_pixels_blocked = if allow_tracking_pixels {
             0
         } else {
             sanitized_ref.tracking_pixels_blocked
         };
+
+        let inline_urls = mail_idx
+            .map(|mail_idx| {
+                cache_inline_attachment_images(&inline_attachments, mail_idx);
+                inline_attachment_urls(&inline_attachments, mail_idx)
+            })
+            .unwrap_or_default();
+        let sanitized = rewrite_inline_attachment_sources(&sanitized_ref.sanitized, &inline_urls);
         let remote_resources_blocked = if allow_remote {
             tracking_pixels_blocked
         } else if allow_tracking_pixels {
@@ -1869,6 +1968,48 @@ fn link_preference_option(text: &'static str, checked: State<bool>) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn image_attachment(content_id: Option<&str>, content_type: &str) -> AttachmentInfo {
+        AttachmentInfo {
+            name: "inline-image".to_string(),
+            size: 4,
+            content_type: content_type.to_string(),
+            data: Some(vec![1, 2, 3, 4]),
+            content_id: content_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn cid_images_are_resolved_from_attachments_without_enabling_remote_images() {
+        let attachments = vec![image_attachment(Some("Logo&1@example.test"), "image/png")];
+        let analysis = sanitize_html(concat!(
+            "<img src='CID:Logo&amp;1@example.test' alt='logo'>",
+            "<img src='https://images.example.test/banner.png' alt='remote'>",
+        ));
+        let urls = inline_attachment_urls(&attachments, 7);
+        let rendered = rewrite_inline_attachment_sources(&analysis.sanitized, &urls);
+
+        assert_eq!(analysis.remote_resources_blocked, 1);
+        assert!(rendered.contains("src=\"http://localhost/attachment/7/0\""));
+        assert!(
+            rendered.contains("data-photon-remote-src=\"https://images.example.test/banner.png\"")
+        );
+        assert!(!rendered.contains("src=\"cid:"));
+    }
+
+    #[test]
+    fn only_matching_image_attachments_are_used_for_cid_sources() {
+        let attachments = vec![
+            image_attachment(Some("text@example.test"), "text/plain"),
+            image_attachment(None, "image/png"),
+        ];
+        let urls = inline_attachment_urls(&attachments, 3);
+        let html = "<img src=\"cid:text@example.test\"><img src=\"cid:missing@example.test\">";
+        let rendered = rewrite_inline_attachment_sources(html, &urls);
+
+        assert!(rendered.contains("src=\"cid:text@example.test\""));
+        assert!(rendered.contains("src=\"cid:missing@example.test\""));
+    }
 
     #[test]
     fn html5_sanitization_removes_obfuscated_active_markup_without_rewriting_text() {

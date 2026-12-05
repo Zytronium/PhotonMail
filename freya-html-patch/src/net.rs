@@ -59,6 +59,14 @@ impl NetProvider for HttpNetProvider {
         }
 
         let cached_bytes = self.cache.read(&request.url);
+        let is_local_attachment = request
+            .url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("localhost"))
+            && request.url.path().starts_with("/attachment/");
+        if is_local_attachment && cached_bytes.is_none() {
+            return;
+        }
         let generation = self.gif_animations.generation();
         let handler = Box::new(GifNetHandler {
             inner: handler,
@@ -464,6 +472,24 @@ mod tests {
         let (queued_url, _handler, queued_bytes) = requests.try_recv().unwrap();
         assert_eq!(queued_url, url);
         assert_eq!(queued_bytes, Some(bytes));
+    }
+
+    #[test]
+    fn missing_local_attachment_resources_are_never_fetched_over_network() {
+        let (fetch, mut requests) = unbounded();
+        let provider = HttpNetProvider {
+            fetch,
+            cache: ResourceCache::default(),
+            gif_animations: make_animation_context(),
+        };
+
+        provider.fetch(
+            0,
+            Request::get(Url::parse("http://localhost/attachment/1/2").unwrap()),
+            Box::new(CaptureHandler(mpsc::channel().0)),
+        );
+
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]

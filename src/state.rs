@@ -168,15 +168,15 @@ pub struct ComposePre {
     pub to: String,
     pub cc: String,
     pub subject: String,
-    /// Plain text body pre-filled in the editor (replies, plain-text forwards).
-    /// When `html_body` is Some (HTML forward), this field is empty so the editor starts blank.
+    /// Plain text body pre-filled in the editor (plain-text forwards).
+    /// When `html_body` is Some, this field is empty so the editor starts blank.
     pub body: String,
-    /// HTML body for forwarded messages. When present, the compose pane sends
-    /// a multipart/alternative message with this HTML as the forwarded content.
+    /// HTML body for quoted or forwarded messages, shown separately from the editable body.
     pub html_body: Option<String>,
-    /// Plain-text version of the forwarded content (for the text/plain part of the MIME message).
-    /// Used only when `html_body` is Some, so the plain-text alternative still carries the forwarded text.
+    /// Plain-text version of the supplemental content for the text/plain MIME part.
     pub forwarded_plain: Option<String>,
+    /// Mail index used to collapse a reply's quoted original in the compose preview.
+    pub quote_toggle_idx: Option<usize>,
     /// Account index to send from (the account that received the original email).
     pub from_account: usize,
     /// Original message's Message-ID (for In-Reply-To/References headers).

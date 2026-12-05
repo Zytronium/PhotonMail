@@ -90,7 +90,7 @@ pub struct NewMailMessage {
 }
 
 /// Metadata about a single email attachment.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AttachmentInfo {
     /// Suggested filename from Content-Disposition or Content-Type.
     pub name: String,

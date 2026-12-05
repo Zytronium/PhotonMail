@@ -368,13 +368,14 @@ impl Component for ComposePane {
             original_references: p.original_references.clone(),
         });
 
-        // Extract forwarded HTML body so the send closure can append it and render it in the preview.
-        // Stored in use_state so it persists across renders after compose_pre is consumed by .take().
+        // Supplemental HTML content persists after compose_pre is consumed and is appended on send.
         let mut forwarded_html_body: State<Option<String>> =
             use_state(|| compose_pre.as_ref().and_then(|p| p.html_body.clone()));
-        // Plain-text version of forwarded content for the text/plain MIME part.
+        // Plain-text version of supplemental content for the text/plain MIME part.
         let mut forwarded_plain_body: State<Option<String>> =
             use_state(|| compose_pre.as_ref().and_then(|p| p.forwarded_plain.clone()));
+        let mut quote_toggle_idx: State<Option<usize>> =
+            use_state(|| compose_pre.as_ref().and_then(|p| p.quote_toggle_idx));
 
         // Pre-fill from draft if editing an existing draft.
         // We read the draft info from the store using (account, folder, uid).
@@ -391,12 +392,11 @@ impl Component for ComposePane {
             needs_fetch,
             draft_fwd_html,
             draft_fwd_plain,
+            draft_quote_toggle_idx,
         ) = {
             // Reply/Forward pre-fill takes priority over draft editing.
             if let Some(pre) = &compose_pre {
-                // When forwarding an HTML email, the editor body is left empty so the user
-                // can type their message. The forwarded HTML renders in a preview section below.
-                // For plain-text forwards or replies, the body contains the quoted text.
+                // Supplemental HTML content renders in a preview below the editable body.
                 let body_text = if pre.html_body.is_some() {
                     String::new()
                 } else {
@@ -418,6 +418,7 @@ impl Component for ComposePane {
                     None,
                     None,
                     None,
+                    None,
                 )
             } else if let Some((account, folder, uid)) = draft_info {
                 let store = state.store.read();
@@ -425,22 +426,19 @@ impl Component for ComposePane {
                     m.account == account && m.folder == folder && m.uid == uid && !m.removed
                 });
                 if let Some((_, m)) = mail_opt {
-                    let (body_text, draft_forwarded_html) = match &m.body {
+                    let (body_text, draft_forwarded_html, draft_quote_idx) = match &m.body {
                         crate::model::BodyState::Loaded {
                             text, content_type, ..
                         } => {
                             if *content_type == crate::data::MailContentType::Html {
-                                // Check if this HTML draft contains a forwarded <blockquote> section.
-                                // When a forward-draft is saved, the HTML body has the user's content
-                                // followed by the forwarded HTML in a <blockquote>. Split them so the
-                                // editor shows only the user's content and the preview shows the forwarded HTML.
-                                if let Some((user_html, fwd_html)) =
+                                // Split reply and forward supplements from the editable content.
+                                if let Some((user_html, fwd_html, quote_idx)) =
                                     split_draft_forwarded_html(text)
                                 {
                                     let user_body = html_to_editor(&user_html, &m.attachments);
-                                    (user_body, Some(fwd_html))
+                                    (user_body, Some(fwd_html), quote_idx)
                                 } else {
-                                    (html_to_editor(text, &m.attachments), None)
+                                    (html_to_editor(text, &m.attachments), None, None)
                                 }
                             } else {
                                 let t = text.to_string();
@@ -455,10 +453,11 @@ impl Component for ComposePane {
                                         images: Vec::new(),
                                     },
                                     None,
+                                    None,
                                 )
                             }
                         }
-                        _ => (DraftBody::default(), None),
+                        _ => (DraftBody::default(), None, None),
                     };
                     let body_loaded = matches!(m.body, crate::model::BodyState::Loaded { .. });
                     let needs_fetch = !body_loaded && uid != 0;
@@ -491,6 +490,7 @@ impl Component for ComposePane {
                         fetch_info,
                         draft_forwarded_html,
                         draft_fwd_plain,
+                        draft_quote_idx,
                     )
                 } else {
                     // Mail not found in store (e.g. UID changed after save, or not synced yet).
@@ -506,6 +506,7 @@ impl Component for ComposePane {
                             m.subject.clone(),
                             DraftBody::default(),
                             uid,
+                            None,
                             None,
                             None,
                             None,
@@ -525,6 +526,7 @@ impl Component for ComposePane {
                             },
                             None,
                             None,
+                            None,
                         )
                     }
                 }
@@ -539,6 +541,7 @@ impl Component for ComposePane {
                     None,
                     None,
                     None,
+                    None,
                 )
             }
         };
@@ -548,7 +551,7 @@ impl Component for ComposePane {
             state.draft_mail.set(None);
         }
 
-        // Apply draft forwarded HTML to State if compose_pre didn't already set it.
+        // Apply draft supplemental HTML to State if compose_pre didn't already set it.
         if draft_fwd_html.is_some() {
             let mut fwd = forwarded_html_body.write();
             if fwd.is_none() {
@@ -559,6 +562,14 @@ impl Component for ComposePane {
             let mut fwd = forwarded_plain_body.write();
             if fwd.is_none() {
                 *fwd = draft_fwd_plain;
+            }
+        }
+        if draft_quote_toggle_idx.is_some() {
+            quote_toggle_idx.set(draft_quote_toggle_idx);
+        }
+        if draft_quote_toggle_idx.is_some() && forwarded_plain_body.read().is_none() {
+            if let Some(html) = forwarded_html_body.read().as_deref() {
+                forwarded_plain_body.set(Some(reply_quote_html_to_plain(html)));
             }
         }
 
@@ -1691,16 +1702,21 @@ impl Component for ComposePane {
             })
             .child(lines_column);
 
-        // --- Forwarded message (shown inline under the editor, like a traditional client) ---
+        // --- Quoted or forwarded message (shown inline under the editor) ---
         let forwarded_html_val = forwarded_html_body.read().clone();
+        let reply_quote_idx = *quote_toggle_idx.read();
         let forwarded_preview = if let Some(ref fwd_html) = forwarded_html_val {
-            // Preview-only cleanup (the sent message still uses the untouched HTML):
-            // drop the leading "--- Forwarded message ---" paragraph (the divider below says
-            // it) and zero the body margin so the content sits flush.
+            // Preview-only cleanup; the sent message still uses the untouched HTML.
             let html = {
-                let trimmed = fwd_html.trim_start();
-                let marker = "<p>--- Forwarded message ---</p>";
-                let body = trimmed.strip_prefix(marker).unwrap_or(trimmed);
+                let body = if let Some(mail_idx) = reply_quote_idx {
+                    let expanded = state.quoted_expanded.read().contains(&mail_idx);
+                    crate::mail::quoting::prepare_html_quotes(fwd_html, expanded)
+                        .unwrap_or_else(|| fwd_html.clone())
+                } else {
+                    let trimmed = fwd_html.trim_start();
+                    let marker = "<p>--- Forwarded message ---</p>";
+                    trimmed.strip_prefix(marker).unwrap_or(trimmed).to_string()
+                };
                 format!("<style>html,body{{margin:0;padding:0}}</style>{}", body)
             };
             let line = || {
@@ -1709,7 +1725,11 @@ impl Component for ComposePane {
                     .height(Size::px(1.))
                     .background(Fill::from(DARK.divider))
             };
-            // "---- Forwarded message ----" divider
+            let section_label = if reply_quote_idx.is_some() {
+                "Quoted message"
+            } else {
+                "Forwarded message"
+            };
             let divider_row = rect()
                 .width(Size::fill())
                 .padding((10., 0., 8., 0.))
@@ -1718,12 +1738,7 @@ impl Component for ComposePane {
                 .cross_align(Alignment::Center)
                 .spacing(10.)
                 .child(line())
-                .child(
-                    label()
-                        .text("Forwarded message")
-                        .color(DARK.muted)
-                        .font_size(12.),
-                )
+                .child(label().text(section_label).color(DARK.muted).font_size(12.))
                 .child(line());
             // HtmlViewer paints a viewport-sized window and scrolls the document itself
             // (mouse wheel), so it must not sit inside a ScrollView.
@@ -1743,7 +1758,9 @@ impl Component for ComposePane {
                                 html,
                                 sender_email: String::new(),
                                 state: state.clone(),
-                                quote_toggle_idx: None,
+                                quote_toggle_idx: reply_quote_idx,
+                                inline_attachments: Vec::new(),
+                                mail_idx: None,
                             }),
                     ),
             )
@@ -1752,8 +1769,8 @@ impl Component for ComposePane {
         };
 
         let body_area = if forwarded_html_val.is_some() {
-            // Forwarding: no outer ScrollView. The editor keeps its fixed height and the
-            // forwarded preview fills the rest, scrolling internally.
+            // Supplemental content uses no outer ScrollView. The editor keeps its fixed height
+            // and the preview fills the rest, scrolling internally.
             rect()
                 .width(Size::fill())
                 .height(Size::flex(1.))
@@ -3764,12 +3781,13 @@ mod tests {
             "{user_html}<p>--- Forwarded message ---</p><blockquote><p>Original</p></blockquote>"
         );
 
-        let (actual_user_html, forwarded_html) =
+        let (actual_user_html, forwarded_html, quote_toggle_idx) =
             split_draft_forwarded_html(&html).expect("forwarded section should be found");
 
         assert_eq!(actual_user_html, user_html);
         assert!(forwarded_html.contains("Original"));
         assert!(!actual_user_html.contains("Forwarded message"));
+        assert_eq!(quote_toggle_idx, None);
     }
 
     #[test]
@@ -3780,12 +3798,31 @@ mod tests {
             "<blockquote><p>Original message</p></blockquote>",
         );
 
-        let (user_html, forwarded_html) =
+        let (user_html, forwarded_html, quote_toggle_idx) =
             split_draft_forwarded_html(html).expect("marked forwarded section should be found");
 
         assert!(user_html.contains("User quote"));
         assert!(!user_html.contains("Forwarded message"));
         assert!(forwarded_html.contains("Original message"));
+        assert_eq!(quote_toggle_idx, None);
+    }
+
+    #[test]
+    fn reply_quote_draft_split_keeps_the_quote_out_of_the_editor() {
+        let html = concat!(
+            "<p>My reply</p>",
+            "<p data-photonmail-reply-quote=\"true\" data-photonmail-quote-index=\"7\">",
+            "On Monday, Alice wrote:</p>",
+            "<blockquote><p>Original message</p></blockquote>",
+        );
+
+        let (user_html, quoted_html, quote_toggle_idx) =
+            split_draft_forwarded_html(html).expect("reply quote section should be found");
+
+        assert_eq!(user_html, "<p>My reply</p>");
+        assert!(quoted_html.contains("data-photonmail-reply-quote=\"true\""));
+        assert!(quoted_html.contains("Original message"));
+        assert_eq!(quote_toggle_idx, Some(7));
     }
 
     #[test]
@@ -3868,12 +3905,19 @@ mod tests {
     }
 }
 
-/// Split a saved draft's HTML body into the user's typed content and the forwarded HTML.
-///
-/// New drafts carry a private marker on the generated forwarded section; older drafts are
-/// recognized by the generated "Forwarded message" label and its following blockquote.
-fn split_draft_forwarded_html(html: &str) -> Option<(String, String)> {
+/// Split a saved draft's HTML body into user-authored content and its quoted or forwarded supplement.
+fn split_draft_forwarded_html(html: &str) -> Option<(String, String, Option<usize>)> {
     let lower = html.to_ascii_lowercase();
+    let reply_marker = "<p data-photonmail-reply-quote=\"true\"";
+    if let Some(marker_pos) = lower.find(reply_marker) {
+        let tag_end = lower[marker_pos..].find('>')? + marker_pos + 1;
+        let quote_idx = tag_attr(&html[marker_pos..tag_end], "data-photonmail-quote-index")
+            .and_then(|index| index.parse().ok());
+        let user_html = html[..marker_pos].trim().to_string();
+        let quoted_html = crate::html_viewer::sanitize_forwarded_html(&html[marker_pos..]);
+        return Some((user_html, quoted_html, quote_idx));
+    }
+
     let new_marker = "<p data-photonmail-forwarded=\"true\">--- forwarded message ---</p>";
     let (split_pos, forwarded_pos) = if let Some(marker_pos) = lower.find(new_marker) {
         let mut forwarded_pos = marker_pos + new_marker.len();
@@ -3912,5 +3956,24 @@ fn split_draft_forwarded_html(html: &str) -> Option<(String, String)> {
 
     let forwarded_html = crate::html_viewer::sanitize_forwarded_html(&html[forwarded_pos..]);
 
-    Some((user_html, forwarded_html))
+    Some((user_html, forwarded_html, None))
+}
+
+fn reply_quote_html_to_plain(html: &str) -> String {
+    let text = crate::mail::parse::strip_html_tags(html);
+    let Some((attribution, quoted)) = text.split_once('\n') else {
+        return text;
+    };
+    let quoted = quoted
+        .lines()
+        .map(|line| {
+            if line.trim().is_empty() {
+                String::new()
+            } else {
+                format!(">{line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{}\n{}", attribution.trim(), quoted.trim())
 }
