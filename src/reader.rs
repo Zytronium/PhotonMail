@@ -143,6 +143,7 @@ impl Component for MailView {
     fn render(&self) -> impl IntoElement {
         let state = self.state;
         let details_open = use_state(|| false);
+        let attachments_open = use_state(|| None::<(usize, bool)>);
         let source_mail = use_state(|| None::<usize>);
         let empty_text = if state.store.read().accounts.is_empty() {
             "Add an account to get started"
@@ -590,6 +591,10 @@ impl Component for MailView {
                 // Attachments section — clone the list so we own the data for closures
                 let attachments = m.attachments.clone();
                 let mail_index = i;
+                let attachments_expanded = attachments_open()
+                    .filter(|(open_mail, _)| *open_mail == mail_index)
+                    .map(|(_, expanded)| expanded)
+                    .unwrap_or(false);
                 let attachments_section = if !attachments.is_empty() {
                     let count = attachments.len();
                     let label_text =
@@ -675,26 +680,40 @@ impl Component for MailView {
                         );
                     }
 
-                    Some(
-                        rect()
-                            .width(Size::fill())
-                            .padding(10.)
-                            .corner_radius(8.)
-                            .background(DARK.panel)
-                            .vertical()
-                            .spacing(6.)
-                            .child(
-                                rect()
-                                    .horizontal()
-                                    .spacing(6.)
-                                    .cross_align(Alignment::Center)
-                                    .child(icon(PAPERCLIP, 14., DARK.muted))
-                                    .child(
-                                        label().text(label_text).color(DARK.muted).font_size(11.),
-                                    ),
-                            )
-                            .child(items_col),
-                    )
+                    let mut s_attachments = attachments_open;
+                    let header = rect()
+                        .width(Size::fill())
+                        .horizontal()
+                        .spacing(6.)
+                        .cross_align(Alignment::Center)
+                        .cursor(CursorIcon::Pointer)
+                        .on_press(move |_| {
+                            s_attachments.set(Some((mail_index, !attachments_expanded)));
+                        })
+                        .child(icon(PAPERCLIP, 14., DARK.muted))
+                        .child(label().text(label_text).color(DARK.muted).font_size(11.))
+                        .child(icon(
+                            if attachments_expanded {
+                                CHEVRON_DOWN
+                            } else {
+                                CHEVRON_RIGHT
+                            },
+                            14.,
+                            DARK.muted,
+                        ));
+
+                    let mut section = rect()
+                        .width(Size::fill())
+                        .padding(10.)
+                        .corner_radius(8.)
+                        .background(DARK.panel)
+                        .vertical()
+                        .spacing(6.)
+                        .child(header);
+                    if attachments_expanded {
+                        section = section.child(items_col);
+                    }
+                    Some(section)
                 } else {
                     None
                 };
@@ -836,7 +855,11 @@ impl Component for MailView {
                     None
                 };
 
-                let mut col = rect().height(Size::fill()).spacing(16.);
+                let mut col = rect()
+                    .height(Size::fill())
+                    .vertical()
+                    .content(Content::Flex)
+                    .spacing(16.);
 
                 if let Some(mailing_list_banner) = mailing_list_banner {
                     col = col.child(mailing_list_banner);
@@ -848,10 +871,6 @@ impl Component for MailView {
                 }
                 col = col.child(divider());
 
-                if let Some(att_section) = attachments_section {
-                    col = col.child(att_section);
-                }
-
                 // The HTML viewer loads its document once, so key the body by message and
                 // quote state to rebuild it when either changes.
                 let body_key = format!("body-{}-{}", i, state.quoted_expanded.read().contains(&i));
@@ -859,9 +878,13 @@ impl Component for MailView {
                     rect()
                         .key(body_key)
                         .width(Size::fill())
-                        .height(Size::fill())
+                        .height(Size::flex(1.))
                         .child(body_content),
                 );
+
+                if let Some(att_section) = attachments_section {
+                    col = col.child(att_section);
+                }
 
                 col
             }
