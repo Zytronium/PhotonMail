@@ -355,12 +355,12 @@ impl Component for MessageList {
             let v = !*s_filter.unread_only.read();
             s_filter.set_unread_only(v);
         })
-        .into();
+            .into();
 
         let all_on_press: EventHandler<Event<PressEventData>> = (move |_| {
             s_all.set_unread_only(false);
         })
-        .into();
+            .into();
 
         let selected_label = *state.selected_custom_label.read();
         let title = if let Some(label_id) = selected_label {
@@ -394,13 +394,13 @@ impl Component for MessageList {
         let select_all_on_press: EventHandler<Event<PressEventData>> = (move |_| {
             s_bulk_select.set_bulk_selection(&visible_for_selection, true);
         })
-        .into();
+            .into();
         let mut s_bulk_deselect = state;
         let visible_for_deselection = visible.clone();
         let deselect_all_on_press: EventHandler<Event<PressEventData>> = (move |_| {
             s_bulk_deselect.set_bulk_selection(&visible_for_deselection, false);
         })
-        .into();
+            .into();
         let selection_toolbar = rect()
             .horizontal()
             .content(Content::Flex)
@@ -452,28 +452,28 @@ impl Component for MessageList {
             let archive_on_press: EventHandler<Event<PressEventData>> = (move |_| {
                 s_bulk_archive.bulk_archive(&archive_indices);
             })
-            .into();
+                .into();
 
             let mut s_bulk_spam = state;
             let spam_indices = selected_indices.clone();
             let spam_on_press: EventHandler<Event<PressEventData>> = (move |_| {
                 s_bulk_spam.bulk_spam(&spam_indices);
             })
-            .into();
+                .into();
 
             let mut s_bulk_trash = state;
             let trash_indices = selected_indices.clone();
             let trash_on_press: EventHandler<Event<PressEventData>> = (move |_| {
                 s_bulk_trash.bulk_trash(&trash_indices);
             })
-            .into();
+                .into();
 
             let mut s_bulk_read = state;
             let read_indices = selected_indices.clone();
             let read_on_press: EventHandler<Event<PressEventData>> = (move |_| {
                 s_bulk_read.bulk_set_unread(&read_indices, target_unread);
             })
-            .into();
+                .into();
 
             Some(
                 rect()
@@ -582,7 +582,7 @@ impl Component for MessageList {
         } else {
             let total = visible.len();
             let window = (window_start, message_window_data(&visible, window_start));
-            rect().child(
+            rect().width(Size::fill()).height(Size::flex(1.)).child(
                 VirtualScrollView::new_with_data_controlled(
                     window,
                     move |item, window: &(usize, Vec<MessageRowData>)| {
@@ -590,8 +590,9 @@ impl Component for MessageList {
                         match item.index.checked_sub(*start).and_then(|row| rows.get(row)) {
                             Some(row) => rect()
                                 .key(row.key())
+                                .width(Size::fill())
                                 .height(Size::px(MESSAGE_ROW_HEIGHT))
-                                .padding((1., 6., 1., 6.))
+                                .padding((1., 0., 1., 0.))
                                 .child(MessageRow {
                                     state,
                                     i: row.index,
@@ -600,19 +601,20 @@ impl Component for MessageList {
                             // Not loaded: keeps the layout identical without building a row.
                             None => rect()
                                 .key(usize::MAX - item.index)
+                                .width(Size::fill())
                                 .height(Size::px(MESSAGE_ROW_HEIGHT))
                                 .into(),
                         }
                     },
                     scroll_controller,
                 )
-                // Only reset the view when the list itself changes (search, filters).
-                // Moving the loaded window keeps the same view and scroll state.
-                .key(*list_generation.read())
-                .width(Size::fill())
-                .height(Size::fill())
-                .item_size(MESSAGE_ROW_HEIGHT)
-                .length(total),
+                    // Only reset the view when the list itself changes (search, filters).
+                    // Moving the loaded window keeps the same view and scroll state.
+                    .key(*list_generation.read())
+                    .width(Size::fill())
+                    .height(Size::fill())
+                    .item_size(MESSAGE_ROW_HEIGHT)
+                    .length(total),
             )
         };
 
@@ -693,7 +695,7 @@ impl Component for MessageRow {
         // Date, or quick actions while hovering. Same fixed height in both states.
         // Use inline buttons without pointer handlers to avoid flicker — IconButton's
         // on_pointer_enter/leave conflicts with the row's hover detection.
-        let date = rect().height(Size::px(28.)).center().child(
+        let date = rect().height(Size::px(22.)).center().child(
             label()
                 .text(m.date.clone())
                 .color(if unread { DARK.text } else { DARK.muted })
@@ -701,8 +703,8 @@ impl Component for MessageRow {
         );
         let filing_action = if m.folder == ARCHIVE_FOLDER {
             rect()
-                .width(Size::px(28.))
-                .height(Size::px(28.))
+                .width(Size::px(22.))
+                .height(Size::px(22.))
                 .corner_radius(6.)
                 .center()
                 .cursor(freya::winit::window::CursorIcon::Pointer)
@@ -713,8 +715,8 @@ impl Component for MessageRow {
                 .child(icon(INBOX, 16., DARK.muted))
         } else {
             rect()
-                .width(Size::px(28.))
-                .height(Size::px(28.))
+                .width(Size::px(22.))
+                .height(Size::px(22.))
                 .corner_radius(6.)
                 .center()
                 .cursor(freya::winit::window::CursorIcon::Pointer)
@@ -731,8 +733,8 @@ impl Component for MessageRow {
                 .spacing(4.)
                 .child(
                     rect()
-                        .width(Size::px(28.))
-                        .height(Size::px(28.))
+                        .width(Size::px(22.))
+                        .height(Size::px(22.))
                         .corner_radius(6.)
                         .center()
                         .cursor(freya::winit::window::CursorIcon::Pointer)
@@ -750,8 +752,8 @@ impl Component for MessageRow {
                 .child(if m.folder != TRASH_FOLDER {
                     let is_spam = m.folder == SPAM_FOLDER;
                     rect()
-                        .width(Size::px(28.))
-                        .height(Size::px(28.))
+                        .width(Size::px(22.))
+                        .height(Size::px(22.))
                         .corner_radius(6.)
                         .center()
                         .cursor(freya::winit::window::CursorIcon::Pointer)
@@ -765,12 +767,12 @@ impl Component for MessageRow {
                         })
                         .child(icon(SPAM, 16., DARK.muted))
                 } else {
-                    rect().width(Size::px(28.))
+                    rect().width(Size::px(22.))
                 })
                 .child(
                     rect()
-                        .width(Size::px(28.))
-                        .height(Size::px(28.))
+                        .width(Size::px(22.))
+                        .height(Size::px(22.))
                         .corner_radius(6.)
                         .center()
                         .cursor(freya::winit::window::CursorIcon::Pointer)
@@ -794,8 +796,8 @@ impl Component for MessageRow {
                 )
                 .child(
                     rect()
-                        .width(Size::px(28.))
-                        .height(Size::px(28.))
+                        .width(Size::px(22.))
+                        .height(Size::px(22.))
                         .corner_radius(6.)
                         .center()
                         .cursor(freya::winit::window::CursorIcon::Pointer)
@@ -824,8 +826,9 @@ impl Component for MessageRow {
         } else {
             (m.from.clone(), m.from_email.clone())
         };
-        let mut name_row = rect()
+        let name_row = rect()
             .width(Size::fill())
+            .height(Size::px(22.))
             .horizontal()
             .content(Content::Flex)
             .cross_align(Alignment::Center)
@@ -841,35 +844,40 @@ impl Component for MessageRow {
                         .text_overflow(freya::prelude::TextOverflow::Ellipsis),
                 ),
             );
-        if unified {
-            name_row = name_row.child(
-                label()
-                    .text(account.name.clone())
-                    .color(account.color)
-                    .font_size(11.),
-            );
-        }
         let name_row = name_row.child(trailing);
 
-        let email_row = rect()
+        // The account tag lives on this line, pinned to the right edge. The top line's
+        // trailing content changes width (date, star + date, hover actions), so a tag
+        // placed there drifted from row to row and on hover.
+        let mut email_row = rect()
             .width(Size::fill())
             .horizontal()
             .content(Content::Flex)
             .cross_align(Alignment::Center)
             .spacing(6.)
             .child(
+                rect().width(Size::flex(1.)).child(
+                    label()
+                        .text(display_email.clone())
+                        .color(DARK.muted)
+                        .font_size(12.)
+                        .max_lines(1)
+                        .text_overflow(freya::prelude::TextOverflow::Ellipsis),
+                ),
+            );
+        if unified {
+            email_row = email_row.child(
                 label()
-                    .text(display_email.clone())
-                    .color(DARK.muted)
-                    .font_size(12.)
-                    .max_lines(1)
-                    .text_overflow(freya::prelude::TextOverflow::Ellipsis),
-            )
-            .child(rect().width(Size::flex(1.)));
+                    .text(account.name.clone())
+                    .color(account.color)
+                    .font_size(11.)
+                    .max_lines(1),
+            );
+        }
 
         let top = rect()
             .width(Size::fill())
-            .spacing(1.)
+            .spacing(0.)
             .child(name_row)
             .child(email_row);
 
@@ -914,10 +922,11 @@ impl Component for MessageRow {
         let row = rect()
             .width(Size::fill())
             .height(Size::fill())
-            .padding((10., 10., 10., 8.))
+            .padding((6., 10., 6., 8.))
             .corner_radius(10.)
             .horizontal()
             .content(Content::Flex)
+            .cross_align(Alignment::Center)
             .spacing(10.);
         let row = match bg {
             Some(c) => row.background(c),
@@ -953,7 +962,6 @@ impl Component for MessageRow {
                 // Fixed-width gutter so rows line up whether read or not.
                 rect()
                     .width(Size::px(8.))
-                    .margin((14., 0., 0., 0.))
                     .child(if unread {
                         dot(8., DARK.accent)
                     } else {
@@ -1002,7 +1010,8 @@ impl Component for MessageRow {
             .child(
                 rect()
                     .width(Size::flex(1.))
-                    .spacing(2.)
+                    .spacing(1.)
+                    .main_align(Alignment::Center)
                     .child(top)
                     .child(subject_row)
                     .child(

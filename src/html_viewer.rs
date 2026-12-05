@@ -516,10 +516,12 @@ pub fn sanitize_html(html: &str) -> HtmlAnalysis {
     sanitize_html_for_theme(html, ThemeMode::Dark)
 }
 
+#[cfg(test)]
 fn sanitize_html_for_theme(html: &str, theme: ThemeMode) -> HtmlAnalysis {
     sanitize_html_with_policy_and_theme(html, false, false, theme, false)
 }
 
+#[cfg(test)]
 fn sanitize_html_with_policy(
     html: &str,
     allow_remote: bool,
