@@ -467,6 +467,7 @@ mod tests {
     fn mail_shortcuts_are_disabled_in_settings_views() {
         assert!(should_handle_mail_shortcuts(View::Mail));
         assert!(!should_handle_mail_shortcuts(View::Preferences));
+        assert!(!should_handle_mail_shortcuts(View::Labels));
         assert!(!should_handle_mail_shortcuts(View::Settings(0)));
         assert!(!should_handle_mail_shortcuts(View::AddAccount));
         assert!(!should_handle_mail_shortcuts(View::EditAccount(0)));

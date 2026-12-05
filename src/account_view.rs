@@ -1914,18 +1914,11 @@ impl Component for ProviderChoice {
             }
             title_row = title_row.child(warning_icon);
         }
-        let mut name = rect()
-            .width(Size::flex(1.))
-            .child(title_row);
+        let mut name = rect().width(Size::flex(1.)).child(title_row);
         if !self.enabled {
             name = name
                 .spacing(2.)
-                .child(
-                    label()
-                        .text("Coming soon")
-                        .color(DARK.muted)
-                        .font_size(10.),
-                );
+                .child(label().text("Coming soon").color(DARK.muted).font_size(10.));
         }
 
         let choice = rect()

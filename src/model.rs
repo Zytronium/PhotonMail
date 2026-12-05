@@ -12,6 +12,7 @@ use std::{
 use crate::{
     cache::{CachedAttachment, CachedBody, CachedEmail, EmailCache},
     data::{DEMO_ACCOUNTS, DEMO_MAILS, MailContentType},
+    labels::{AssignedLabel, CustomLabel},
     mail::{
         AccountConfig, AttachmentInfo, BodyData, Event, HeaderRow, SyncStatus, parse::fmt_date,
     },
@@ -114,6 +115,10 @@ pub struct Mail {
     /// Ids from the References header (without angle brackets), oldest first. Known once the
     /// body has been loaded.
     pub references: Vec<String>,
+    /// IDs of custom labels assigned by their current rules.
+    pub custom_label_ids: HashSet<u64>,
+    /// Rule revision last evaluated for each custom label, including non-matches.
+    pub label_rule_revisions: HashMap<u64, u64>,
     /// Tombstone: deleted or moved away. Kept so indices stay stable.
     pub removed: bool,
     pub(crate) body_cache_stamp: u64,
@@ -138,6 +143,7 @@ pub enum NoticeSeverity {
 pub struct Store {
     pub accounts: Vec<Account>,
     pub mails: Vec<Mail>,
+    custom_labels: Vec<CustomLabel>,
     index: HashMap<(usize, usize, u32), usize>,
     pub demo: bool,
     /// Current informational or error notice shown in the footer.
@@ -206,6 +212,8 @@ impl Store {
                 message_id: String::new(),
                 in_reply_to: String::new(),
                 references: Vec::new(),
+                custom_label_ids: HashSet::new(),
+                label_rule_revisions: HashMap::new(),
                 removed: false,
                 body_cache_stamp: 0,
             })
@@ -471,14 +479,20 @@ impl Store {
             } else {
                 String::new()
             };
+            let to_email = row.to_emails.join(", ");
             let m = &mut self.mails[i];
+            let label_inputs_changed = m.from != row.from
+                || m.from_email != row.from_email
+                || m.to != to
+                || m.to_email != to_email
+                || m.subject != row.subject;
             m.unread = row.unread;
             m.starred = row.starred;
             m.removed = false;
             m.from = row.from;
             m.from_email = row.from_email;
             m.to = to;
-            m.to_email = row.to_emails.join(", ");
+            m.to_email = to_email;
             m.cc_email = row.cc_emails.join(", ");
             m.bcc_email = row.bcc_emails.join(", ");
             m.reply_to = row.reply_to;
@@ -491,6 +505,9 @@ impl Store {
             m.ts = row.ts;
             m.message_id = row.message_id;
             m.in_reply_to = row.in_reply_to;
+            if label_inputs_changed {
+                self.evaluate_mail_labels(i);
+            }
             return;
         }
         let to = if matches!(folder, crate::mail::DRAFTS | crate::mail::SENT) {
@@ -526,10 +543,70 @@ impl Store {
             message_id: row.message_id,
             in_reply_to: row.in_reply_to,
             references: Vec::new(),
+            custom_label_ids: HashSet::new(),
+            label_rule_revisions: HashMap::new(),
             removed: false,
             body_cache_stamp: 0,
         });
         self.index.insert(key, self.mails.len() - 1);
+        self.evaluate_mail_labels(self.mails.len() - 1);
+    }
+
+    pub fn set_custom_labels(&mut self, labels: &[CustomLabel]) {
+        let previous = std::mem::replace(&mut self.custom_labels, labels.to_vec());
+        let active_ids: HashSet<u64> = labels.iter().map(|label| label.id).collect();
+        for mail in &mut self.mails {
+            mail.custom_label_ids.retain(|id| active_ids.contains(id));
+            mail.label_rule_revisions
+                .retain(|id, _| active_ids.contains(id));
+            for label in labels {
+                let rule_changed = previous
+                    .iter()
+                    .find(|old| old.id == label.id)
+                    .is_none_or(|old| !old.rule_matches(label) || old.revision != label.revision);
+                let stale = rule_changed
+                    || mail.label_rule_revisions.get(&label.id) != Some(&label.revision);
+                if stale {
+                    if label.matches(mail) {
+                        mail.custom_label_ids.insert(label.id);
+                    } else {
+                        mail.custom_label_ids.remove(&label.id);
+                    }
+                    mail.label_rule_revisions.insert(label.id, label.revision);
+                }
+            }
+        }
+    }
+
+    pub fn labels_for_mail(&self, index: usize) -> Vec<AssignedLabel> {
+        let Some(mail) = self.mails.get(index) else {
+            return Vec::new();
+        };
+        self.custom_labels
+            .iter()
+            .filter(|label| mail.custom_label_ids.contains(&label.id))
+            .map(CustomLabel::assignment)
+            .collect()
+    }
+
+    fn evaluate_mail_labels(&mut self, index: usize) {
+        for label in self.custom_labels.clone() {
+            self.evaluate_mail_label(index, &label);
+        }
+    }
+
+    fn evaluate_mail_label(&mut self, index: usize, label: &CustomLabel) {
+        let Some(mail) = self.mails.get(index) else {
+            return;
+        };
+        let matches = label.matches(mail);
+        let mail = &mut self.mails[index];
+        if matches {
+            mail.custom_label_ids.insert(label.id);
+        } else {
+            mail.custom_label_ids.remove(&label.id);
+        }
+        mail.label_rule_revisions.insert(label.id, label.revision);
     }
 
     pub fn restore_cache(
@@ -620,6 +697,8 @@ impl Store {
                 message_id: cached.message_id,
                 in_reply_to: cached.in_reply_to,
                 references: cached.references,
+                custom_label_ids: cached.custom_label_ids.into_iter().collect(),
+                label_rule_revisions: cached.label_rule_revisions,
                 removed: false,
                 body_cache_stamp: self.body_cache_clock,
             });
@@ -687,6 +766,8 @@ impl Store {
                     }
                     _ => None,
                 };
+                let mut custom_label_ids: Vec<_> = mail.custom_label_ids.iter().copied().collect();
+                custom_label_ids.sort_unstable();
                 Some(CachedEmail {
                     account_id,
                     folder: mail.folder,
@@ -718,6 +799,8 @@ impl Store {
                     } else {
                         Vec::new()
                     },
+                    custom_label_ids,
+                    label_rule_revisions: mail.label_rule_revisions.clone(),
                 })
             })
             .collect();
@@ -942,6 +1025,121 @@ mod tests {
             restored.mails[0].attachments[0].data.as_deref(),
             Some(&b"data"[..])
         );
+    }
+
+    #[test]
+    fn custom_label_assignments_survive_cache_and_recompute_on_rule_changes() {
+        let mut source = store_with_idle_account();
+        source.upsert(0, 0, row(5));
+        let label = CustomLabel {
+            id: 17,
+            name: "Messages".to_string(),
+            conditions: vec![crate::labels::LabelCondition {
+                field: crate::labels::LabelField::Subject,
+                operator: crate::labels::LabelOperator::Contains,
+                value: "Message".to_string(),
+            }],
+            ..CustomLabel::default()
+        };
+        source.set_custom_labels(std::slice::from_ref(&label));
+        assert!(source.mails[0].custom_label_ids.contains(&label.id));
+        assert_eq!(source.labels_for_mail(0)[0].name, label.name);
+        assert_eq!(
+            source.mails[0].label_rule_revisions[&label.id],
+            label.revision
+        );
+        source.upsert(0, 0, row(6));
+        assert!(source.mails[1].custom_label_ids.contains(&label.id));
+
+        let mut restored = store_with_idle_account();
+        restored.restore_cache(source.cache_snapshot(), &HashSet::new(), &HashSet::new());
+        restored.set_custom_labels(std::slice::from_ref(&label));
+        assert!(restored.mails[0].custom_label_ids.contains(&label.id));
+        assert_eq!(restored.labels_for_mail(0)[0].name, label.name);
+        assert_eq!(
+            restored.mails[0].label_rule_revisions[&label.id],
+            label.revision
+        );
+
+        let renamed_label = CustomLabel {
+            name: "Urgent".to_string(),
+            color: (29, 151, 108),
+            ..label.clone()
+        };
+        restored.set_custom_labels(std::slice::from_ref(&renamed_label));
+        assert_eq!(restored.labels_for_mail(0)[0].name, "Urgent");
+        assert_eq!(restored.labels_for_mail(0)[0].color, (29, 151, 108));
+        assert_eq!(
+            restored.mails[0].label_rule_revisions[&label.id],
+            label.revision
+        );
+
+        let changed_label = CustomLabel {
+            revision: label.revision + 1,
+            conditions: vec![crate::labels::LabelCondition {
+                value: "not present".to_string(),
+                ..label.conditions[0].clone()
+            }],
+            ..label.clone()
+        };
+        restored.set_custom_labels(std::slice::from_ref(&changed_label));
+        assert!(!restored.mails[0].custom_label_ids.contains(&label.id));
+        assert_eq!(
+            restored.mails[0].label_rule_revisions[&label.id],
+            changed_label.revision
+        );
+
+        restored.set_custom_labels(&[]);
+        assert!(restored.mails[0].custom_label_ids.is_empty());
+        assert!(restored.mails[0].label_rule_revisions.is_empty());
+    }
+
+    #[test]
+    fn custom_label_assignments_recompute_when_existing_headers_change() {
+        let mut store = store_with_idle_account();
+        store.upsert(0, 0, row(5));
+        let label = CustomLabel {
+            id: 23,
+            name: "Important".to_string(),
+            conditions: vec![crate::labels::LabelCondition {
+                field: crate::labels::LabelField::Subject,
+                operator: crate::labels::LabelOperator::Contains,
+                value: "important".to_string(),
+            }],
+            ..CustomLabel::default()
+        };
+        store.set_custom_labels(std::slice::from_ref(&label));
+        assert!(!store.mails[0].custom_label_ids.contains(&label.id));
+
+        let mut updated_row = row(5);
+        updated_row.subject = "Important follow-up".to_string();
+        store.upsert(0, 0, updated_row);
+
+        assert!(store.mails[0].custom_label_ids.contains(&label.id));
+    }
+
+    #[test]
+    fn custom_label_assignments_recompute_when_sender_name_changes() {
+        let mut store = store_with_idle_account();
+        store.upsert(0, 0, row(5));
+        let label = CustomLabel {
+            id: 24,
+            name: "Named sender".to_string(),
+            conditions: vec![crate::labels::LabelCondition {
+                field: crate::labels::LabelField::From,
+                operator: crate::labels::LabelOperator::Contains,
+                value: "Alice Example".to_string(),
+            }],
+            ..CustomLabel::default()
+        };
+        store.set_custom_labels(std::slice::from_ref(&label));
+        assert!(!store.mails[0].custom_label_ids.contains(&label.id));
+
+        let mut updated_row = row(5);
+        updated_row.from = "Alice Example".to_string();
+        store.upsert(0, 0, updated_row);
+
+        assert!(store.mails[0].custom_label_ids.contains(&label.id));
     }
 
     #[test]

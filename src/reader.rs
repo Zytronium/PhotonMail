@@ -8,6 +8,7 @@ use crate::{
     data::MailContentType,
     html_viewer::SecureHtmlViewer,
     icons::{CHEVRON_LEFT, *},
+    labels_view::LabelsView,
     mail::{
         ARCHIVE as ARCHIVE_FOLDER, AttachmentInfo, DRAFTS, SPAM as SPAM_FOLDER,
         TRASH as TRASH_FOLDER, quoting,
@@ -38,7 +39,11 @@ impl Component for Reader {
         let view = *state.view.read();
         let show_back = matches!(
             view,
-            View::AddAccount | View::Preferences | View::Settings(_) | View::EditAccount(_)
+            View::AddAccount
+                | View::Preferences
+                | View::Labels
+                | View::Settings(_)
+                | View::EditAccount(_)
         );
 
         let mut col = rect().content(Content::Flex).spacing(16.).padding(10.);
@@ -105,6 +110,7 @@ impl Component for Reader {
             }),
             View::AddAccount => rect().child(AddAccountView { state }),
             View::Preferences => rect().child(PreferencesView { state }),
+            View::Labels => rect().child(LabelsView { state }),
             View::Settings(index) => rect().child(AccountSettings { state, index }),
             View::EditAccount(index) => rect().child(EditAccountView { state, index }),
         };

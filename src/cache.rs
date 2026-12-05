@@ -45,6 +45,10 @@ pub(crate) struct CachedEmail {
     pub message_id: String,
     pub in_reply_to: String,
     pub references: Vec<String>,
+    #[serde(default)]
+    pub custom_label_ids: Vec<u64>,
+    #[serde(default)]
+    pub label_rule_revisions: std::collections::HashMap<u64, u64>,
 }
 
 #[derive(Deserialize, Serialize)]

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     icons::PLAY,
+    labels::{CustomLabel, LabelCondition},
     pgp::KeyInfo,
     state::AppState,
     theme::{AccentColor, BackgroundHue, DARK, ThemeMode, current_palette_index, set_current},
@@ -139,6 +140,8 @@ pub struct AppSettings {
     pub accent_color: AccentColor,
     pub background_hue: BackgroundHue,
     pub background_intensity: u8,
+    pub custom_labels: Vec<CustomLabel>,
+    next_custom_label_id: u64,
 }
 
 impl Default for AppSettings {
@@ -164,11 +167,51 @@ impl Default for AppSettings {
             accent_color: AccentColor::default(),
             background_hue: BackgroundHue::default(),
             background_intensity: DEFAULT_BACKGROUND_INTENSITY,
+            custom_labels: Vec::new(),
+            next_custom_label_id: 1,
         }
     }
 }
 
 impl AppSettings {
+    pub fn add_custom_label(&mut self) {
+        let id = self.next_custom_label_id.max(
+            self.custom_labels
+                .iter()
+                .map(|label| label.id.saturating_add(1))
+                .max()
+                .unwrap_or(1),
+        );
+        self.next_custom_label_id = id.wrapping_add(1).max(1);
+        let mut label = CustomLabel {
+            id,
+            name: "New label".to_string(),
+            ..CustomLabel::default()
+        };
+        label.conditions.push(LabelCondition::default());
+        self.custom_labels.push(label);
+    }
+
+    pub(crate) fn normalize_custom_label_revisions(&mut self, previous: &Self) {
+        for label in &mut self.custom_labels {
+            if let Some(old) = previous.custom_labels.iter().find(|old| old.id == label.id) {
+                label.revision = if old.rule_matches(label) {
+                    old.revision
+                } else {
+                    old.revision.wrapping_add(1).max(1)
+                };
+            } else {
+                label.revision = label.revision.max(1);
+            }
+        }
+        self.next_custom_label_id = self.next_custom_label_id.max(
+            self.custom_labels
+                .iter()
+                .map(|label| label.id.saturating_add(1))
+                .max()
+                .unwrap_or(1),
+        );
+    }
     pub fn ordered_account_ids(&self, account_ids: &[String]) -> Vec<String> {
         let mut ordered: Vec<String> = self
             .sidebar_account_order
@@ -1610,6 +1653,34 @@ fn option_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_label_ids_are_unique_and_only_rule_changes_advance_revisions() {
+        let mut settings = AppSettings::default();
+        settings.custom_labels.push(CustomLabel {
+            id: 1,
+            name: "Existing".to_string(),
+            ..CustomLabel::default()
+        });
+        settings.add_custom_label();
+        assert_eq!(settings.custom_labels[1].id, 2);
+
+        let previous = settings.clone();
+        settings.custom_labels[0].name = "Renamed".to_string();
+        settings.normalize_custom_label_revisions(&previous);
+        assert_eq!(
+            settings.custom_labels[0].revision,
+            previous.custom_labels[0].revision
+        );
+
+        let previous = settings.clone();
+        settings.custom_labels[0].match_any = true;
+        settings.normalize_custom_label_revisions(&previous);
+        assert_eq!(
+            settings.custom_labels[0].revision,
+            previous.custom_labels[0].revision + 1
+        );
+    }
 
     #[test]
     fn new_preferences_use_multiplier_defaults_and_validate_grain_strength() {

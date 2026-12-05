@@ -55,11 +55,6 @@ pub const DEMO_ACCOUNTS: [DemoAccount; 3] = [
     },
 ];
 pub const FOLDERS: [&str; 6] = ["Inbox", "Drafts", "Sent", "Archive", "Spam", "Trash"];
-pub const LABELS: [(&str, Rgb); 3] = [
-    ("Receipts", (240, 140, 40)),
-    ("Travel", (0, 150, 136)),
-    ("Important", (220, 70, 90)),
-];
 pub const DEMO_MAILS: [DemoMail; 18] = [
     // 1. Simple plain-text email
     DemoMail {

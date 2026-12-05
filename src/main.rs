@@ -8,6 +8,8 @@ mod grain;
 mod html_viewer;
 mod icons;
 mod keyboard;
+mod labels;
+mod labels_view;
 mod link_prefs;
 mod link_safety;
 mod mail;

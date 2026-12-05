@@ -2,7 +2,16 @@
 
 Below is a **non-exhaustive** list of planned features for Photon Mail.
 
-- Custom labels based on filters and conditions
+- Inline attachment rendering
+- Notification count badge in taskbar
+- GitHub CI/CD workflow for packaging app for Windows, macOS, and various Linux distros
+  - .exe
+  - .msi
+  - .dmg
+  - .appimage
+  - .flatpak
+  - .rpm
+  - .deb
 - Auto-updater
 - "AMERICA MODE!!" setting
   - Rebrands app into Freagle Mail

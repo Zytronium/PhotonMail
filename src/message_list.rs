@@ -150,6 +150,24 @@ fn message_window(indices: &[usize], start: usize) -> &[usize] {
     &indices[start..end]
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MessageRowData {
+    index: usize,
+}
+
+impl MessageRowData {
+    fn key(&self) -> String {
+        self.index.to_string()
+    }
+}
+
+fn message_window_data(indices: &[usize], start: usize) -> Vec<MessageRowData> {
+    message_window(indices, start)
+        .iter()
+        .map(|&index| MessageRowData { index })
+        .collect()
+}
+
 /// First visible row (index into the whole list) for a scroll position, which is negative
 /// when scrolled down.
 fn top_visible_row(position: i32) -> usize {
@@ -164,8 +182,8 @@ fn target_window_start(available: usize, start: usize, top_row: usize) -> Option
     let has_newer = start > 0;
     let has_older = start < last_start;
     let near_top = has_newer && top_row <= start + NEWER_TRIGGER_TOP_ROW;
-    let near_bottom = has_older
-        && top_row + OLDER_TRIGGER_TOP_ROWS_FROM_END >= start + EMAILS_PER_PAGE;
+    let near_bottom =
+        has_older && top_row + OLDER_TRIGGER_TOP_ROWS_FROM_END >= start + EMAILS_PER_PAGE;
     if !(near_top || near_bottom) {
         return None;
     }
@@ -344,7 +362,16 @@ impl Component for MessageList {
         })
         .into();
 
-        let title = if starred_only {
+        let selected_label = *state.selected_custom_label.read();
+        let title = if let Some(label_id) = selected_label {
+            state
+                .settings
+                .read()
+                .custom_labels
+                .iter()
+                .find(|label| label.id == label_id)
+                .map_or_else(|| "Custom label".to_string(), |label| label.name.clone())
+        } else if starred_only {
             "Starred".to_string()
         } else if acc.is_none() && fol == INBOX_FOLDER {
             "All inboxes".to_string()
@@ -554,17 +581,21 @@ impl Component for MessageList {
             }
         } else {
             let total = visible.len();
-            let window = (window_start, message_window(&visible, window_start).to_vec());
+            let window = (window_start, message_window_data(&visible, window_start));
             rect().child(
                 VirtualScrollView::new_with_data_controlled(
                     window,
-                    move |item, window: &(usize, Vec<usize>)| {
+                    move |item, window: &(usize, Vec<MessageRowData>)| {
                         let (start, rows) = window;
                         match item.index.checked_sub(*start).and_then(|row| rows.get(row)) {
-                            Some(&i) => rect()
-                                .key(i)
+                            Some(row) => rect()
+                                .key(row.key())
+                                .height(Size::px(MESSAGE_ROW_HEIGHT))
                                 .padding((1., 6., 1., 6.))
-                                .child(MessageRow { state, i })
+                                .child(MessageRow {
+                                    state,
+                                    i: row.index,
+                                })
                                 .into(),
                             // Not loaded: keeps the layout identical without building a row.
                             None => rect()
@@ -575,13 +606,13 @@ impl Component for MessageList {
                     },
                     scroll_controller,
                 )
-                    // Only reset the view when the list itself changes (search, filters).
-                    // Moving the loaded window keeps the same view and scroll state.
-                    .key(*list_generation.read())
-                    .width(Size::fill())
-                    .height(Size::fill())
-                    .item_size(MESSAGE_ROW_HEIGHT)
-                    .length(total),
+                // Only reset the view when the list itself changes (search, filters).
+                // Moving the loaded window keeps the same view and scroll state.
+                .key(*list_generation.read())
+                .width(Size::fill())
+                .height(Size::fill())
+                .item_size(MESSAGE_ROW_HEIGHT)
+                .length(total),
             )
         };
 
@@ -621,13 +652,14 @@ impl Component for MessageRow {
         let mut avatar_hovering = use_state(|| false);
         let state = self.state;
         let i = self.i;
-        let (m, account) = {
+        let (m, account, labels) = {
             let store = state.store.read();
             let Some(m) = store.mails.get(i).cloned() else {
                 return rect();
             };
             let account = store.accounts[m.account].clone();
-            (m, account)
+            let labels = store.labels_for_mail(i);
+            (m, account, labels)
         };
         let open_selected = *state.selected.read() == Some(i);
         let bulk_selected = state.bulk_selected.read().contains(&i);
@@ -841,8 +873,47 @@ impl Component for MessageRow {
             .child(name_row)
             .child(email_row);
 
+        let mut label_badges = rect().horizontal().content(Content::fit()).spacing(4.);
+        for custom_label in &labels {
+            label_badges = label_badges.child(
+                rect()
+                    .padding((2., 6., 2., 6.))
+                    .corner_radius(6.)
+                    .background(Color::from_rgb(
+                        custom_label.color.0,
+                        custom_label.color.1,
+                        custom_label.color.2,
+                    ))
+                    .child(
+                        label()
+                            .text(custom_label.name.clone())
+                            .color(DARK.text)
+                            .font_size(10.)
+                            .max_lines(1),
+                    ),
+            );
+        }
+        let subject_row = rect()
+            .width(Size::fill())
+            .horizontal()
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(4.)
+            .child(
+                rect().width(Size::flex(1.)).child(
+                    label()
+                        .text(m.subject.clone())
+                        .color(DARK.text)
+                        .font_weight(weight)
+                        .max_lines(1)
+                        .text_overflow(freya::prelude::TextOverflow::Ellipsis),
+                ),
+            )
+            .maybe_child((!labels.is_empty()).then_some(label_badges));
+
         let row = rect()
             .width(Size::fill())
+            .height(Size::fill())
             .padding((10., 10., 10., 8.))
             .corner_radius(10.)
             .horizontal()
@@ -933,14 +1004,7 @@ impl Component for MessageRow {
                     .width(Size::flex(1.))
                     .spacing(2.)
                     .child(top)
-                    .child(
-                        label()
-                            .text(m.subject.clone())
-                            .color(DARK.text)
-                            .font_weight(weight)
-                            .max_lines(1)
-                            .text_overflow(freya::prelude::TextOverflow::Ellipsis),
-                    )
+                    .child(subject_row)
                     .child(
                         label()
                             .text(m.preview.clone())
@@ -1006,62 +1070,52 @@ fn mail_context_menu(state: AppState, indices: Vec<usize>) -> Menu {
                 .border_fill(DARK.divider)
                 .corner_radius(8.),
         )
-        .child(
-            pointer_menu_button(
-                MenuButton::new()
-                    .theme(item_theme.clone())
-                    .on_press(move |_| s_star.bulk_toggle_star(&star_indices))
-                    .child(if target_starred { "Star" } else { "Unstar" }),
-            ),
-        )
-        .child(
-            pointer_menu_button(
-                MenuButton::new()
-                    .theme(item_theme.clone())
-                    .on_press(move |_| s_archive.bulk_archive(&archive_indices))
-                    .child(if target_archived {
-                        "Archive"
-                    } else {
-                        "Unarchive"
-                    }),
-            ),
-        )
-        .child(
-            pointer_menu_button(
-                MenuButton::new()
-                    .theme(item_theme.clone())
-                    .on_press(move |_| s_trash.bulk_toggle_trash(&trash_indices))
-                    .child(if target_trashed {
-                        "Delete"
-                    } else {
-                        "Move to inbox"
-                    }),
-            ),
-        )
-        .child(
-            pointer_menu_button(
-                MenuButton::new()
-                    .theme(item_theme.clone())
-                    .on_press(move |_| s_spam.bulk_spam(&spam_indices))
-                    .child(if target_spam {
-                        "Move to spam"
-                    } else {
-                        "Not spam"
-                    }),
-            ),
-        )
-        .child(
-            pointer_menu_button(
-                MenuButton::new()
-                    .theme(item_theme)
-                    .on_press(move |_| s_read.bulk_set_unread(&indices, !target_read))
-                    .child(if target_read {
-                        "Mark as read"
-                    } else {
-                        "Mark as unread"
-                    }),
-            ),
-        )
+        .child(pointer_menu_button(
+            MenuButton::new()
+                .theme(item_theme.clone())
+                .on_press(move |_| s_star.bulk_toggle_star(&star_indices))
+                .child(if target_starred { "Star" } else { "Unstar" }),
+        ))
+        .child(pointer_menu_button(
+            MenuButton::new()
+                .theme(item_theme.clone())
+                .on_press(move |_| s_archive.bulk_archive(&archive_indices))
+                .child(if target_archived {
+                    "Archive"
+                } else {
+                    "Unarchive"
+                }),
+        ))
+        .child(pointer_menu_button(
+            MenuButton::new()
+                .theme(item_theme.clone())
+                .on_press(move |_| s_trash.bulk_toggle_trash(&trash_indices))
+                .child(if target_trashed {
+                    "Delete"
+                } else {
+                    "Move to inbox"
+                }),
+        ))
+        .child(pointer_menu_button(
+            MenuButton::new()
+                .theme(item_theme.clone())
+                .on_press(move |_| s_spam.bulk_spam(&spam_indices))
+                .child(if target_spam {
+                    "Move to spam"
+                } else {
+                    "Not spam"
+                }),
+        ))
+        .child(pointer_menu_button(
+            MenuButton::new()
+                .theme(item_theme)
+                .on_press(move |_| s_read.bulk_set_unread(&indices, !target_read))
+                .child(if target_read {
+                    "Mark as read"
+                } else {
+                    "Mark as unread"
+                }),
+        ))
 }
 
 fn bulk_read_action(unread_states: impl IntoIterator<Item = bool>) -> (&'static str, bool) {
@@ -1087,8 +1141,14 @@ mod tests {
     fn the_loaded_window_holds_fifty_messages() {
         let messages = (0..225).collect::<Vec<_>>();
         assert_eq!(message_window(&messages, 0), (0..50).collect::<Vec<_>>());
-        assert_eq!(message_window(&messages, 100), (100..150).collect::<Vec<_>>());
-        assert_eq!(message_window(&messages, 175), (175..225).collect::<Vec<_>>());
+        assert_eq!(
+            message_window(&messages, 100),
+            (100..150).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            message_window(&messages, 175),
+            (175..225).collect::<Vec<_>>()
+        );
         assert_eq!(clamped_message_window_start(75, 100), 25);
     }
 

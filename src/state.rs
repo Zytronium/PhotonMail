@@ -21,6 +21,7 @@ pub enum View {
     Compose,
     AddAccount,
     Preferences,
+    Labels,
     Settings(usize),
     EditAccount(usize),
 }
@@ -29,7 +30,11 @@ impl View {
     pub fn is_full_page(self) -> bool {
         matches!(
             self,
-            Self::Preferences | Self::Settings(_) | Self::AddAccount | Self::EditAccount(_)
+            Self::Preferences
+                | Self::Labels
+                | Self::Settings(_)
+                | Self::AddAccount
+                | Self::EditAccount(_)
         )
     }
 }
@@ -41,6 +46,7 @@ mod view_tests {
     #[test]
     fn settings_and_account_views_use_the_full_page() {
         assert!(View::Preferences.is_full_page());
+        assert!(View::Labels.is_full_page());
         assert!(View::Settings(0).is_full_page());
         assert!(View::AddAccount.is_full_page());
         assert!(View::EditAccount(0).is_full_page());
@@ -76,14 +82,17 @@ pub struct AppState {
     pub store: State<Store>,        // accounts + message headers/bodies
     pub engine: State<Engine>,      // channel to the background IMAP workers
     pub expanded: State<Vec<bool>>, // per-account sidebar group (missing = open)
+    pub sidebar_labels_expanded: State<bool>,
     pub view: State<View>,
     pub settings: State<AppSettings>,
+    cache_writer: State<Option<CacheWriter>>,
     pub mark_read_generation: State<u64>,
     pub pending_sends: State<Vec<PendingSend>>,
     pub next_pending_send_id: State<u64>,
     pub unread_only: State<bool>,
     unread_filter_selection: State<Option<(usize, usize, u32)>>,
     pub starred_only: State<bool>,
+    pub selected_custom_label: State<Option<u64>>,
     pub sidebar_width: State<f32>,
     pub message_list_width: State<f32>,
     pub focus_state: State<FocusState>,    // keyboard focus state
@@ -91,8 +100,8 @@ pub struct AppState {
     pub link_dialog_url: State<String>,    // URL for the link confirmation dialog
     pub link_dialog_sender: State<String>, // Sender email for the link confirmation dialog
     pub link_dialog_concern: State<Option<crate::link_safety::Concern>>,
-    pub link_dialog_open: State<bool>,     // Whether the link confirmation dialog is visible
-    pub search_query: State<String>,       // Search query for filtering messages
+    pub link_dialog_open: State<bool>, // Whether the link confirmation dialog is visible
+    pub search_query: State<String>,   // Search query for filtering messages
     pub attachment_preview_mail: State<Option<usize>>, // Mail index of the attachment being previewed
     pub attachment_preview_index: State<usize>,        // Index within the mail's attachments list
     pub attachment_preview_open: State<bool>,          // Whether the preview modal is open
@@ -194,14 +203,17 @@ pub fn use_app_state() -> AppState {
     let settings = use_state(AppSettings::load_from_disk);
     let auto_sync_interval = settings.peek().auto_sync_interval();
     let run_on_startup = settings.peek().run_on_startup;
+    let initial_custom_labels = settings.peek().custom_labels.clone();
 
     let store_configs = configs.clone();
     let store = use_state(move || {
-        if demo {
+        let mut store = if demo {
             Store::demo()
         } else {
             Store::from_configs(&store_configs)
-        }
+        };
+        store.set_custom_labels(&initial_custom_labels);
+        store
     });
     // Starting the engine spawns the I/O thread, which connects every saved account.
     let engine = use_state(move || {
@@ -211,7 +223,7 @@ pub fn use_app_state() -> AppState {
             Engine::start(configs.clone(), auto_sync_interval)
         }
     });
-    let cache_writer = use_hook(move || (!demo).then(CacheWriter::start));
+    let cache_writer = use_state(move || (!demo).then(CacheWriter::start));
 
     let app = AppState {
         account: use_state(|| None),
@@ -221,6 +233,7 @@ pub fn use_app_state() -> AppState {
         store,
         engine,
         expanded: use_state(Vec::new),
+        sidebar_labels_expanded: use_state(|| true),
         // No accounts yet: land on the Add account screen instead of an empty inbox.
         view: use_state(move || {
             if first_run {
@@ -230,12 +243,14 @@ pub fn use_app_state() -> AppState {
             }
         }),
         settings,
+        cache_writer,
         mark_read_generation: use_state(|| 0),
         pending_sends: use_state(Vec::new),
         next_pending_send_id: use_state(|| 0),
         unread_only: use_state(|| false),
         unread_filter_selection: use_state(|| None),
         starred_only: use_state(|| false),
+        selected_custom_label: use_state(|| None),
         sidebar_width: use_state(|| 260.),
         message_list_width: use_state(|| 380.),
         focus_state: use_state(|| FocusState::default()),
@@ -263,6 +278,7 @@ pub fn use_app_state() -> AppState {
         if run_on_startup && let Err(error) = crate::startup::set_enabled(true) {
             eprintln!("Could not update startup registration: {error}");
         }
+        let cache_writer = cache_writer.peek().clone();
         if let Some(writer) = cache_writer.clone() {
             start_cache_load(app, writer.clone());
         }
@@ -284,6 +300,8 @@ fn start_cache_load(app: AppState, writer: CacheWriter) {
         app.store
             .write()
             .restore_cache(cache, &synced_folders, &reset_folders);
+        let labels = app.settings.peek().custom_labels.clone();
+        app.store.write().set_custom_labels(&labels);
         app.cache_ready.set(true);
         writer.save(app.store.read().cache_snapshot());
     });
@@ -752,6 +770,12 @@ impl AppState {
             None
         };
         let store = self.store.read();
+        if let Some(label_id) = *self.selected_custom_label.read() {
+            return visible_mail_indices(&store.mails, None, folder, false, false, None)
+                .into_iter()
+                .filter(|&index| store.mails[index].custom_label_ids.contains(&label_id))
+                .collect();
+        }
         visible_mail_indices(
             &store.mails,
             account,
@@ -839,6 +863,17 @@ impl AppState {
             .count()
     }
 
+    pub fn custom_label_unread(&self, label_id: u64) -> usize {
+        self.store
+            .read()
+            .mails
+            .iter()
+            .filter(|mail| {
+                mail.unread && !mail.removed && mail.custom_label_ids.contains(&label_id)
+            })
+            .count()
+    }
+
     pub fn sidebar_account_indices(&self) -> Vec<usize> {
         let account_ids: Vec<String> = self
             .store
@@ -902,6 +937,7 @@ impl AppState {
         self.account.set(account);
         self.folder.set(folder);
         self.starred_only.set(false);
+        self.selected_custom_label.set(None);
         self.set_view(View::Mail);
 
         // Make sure what's on screen is fresh. Workers skip folders synced in the last
@@ -920,6 +956,7 @@ impl AppState {
         self.account.set(Some(account));
         self.folder.set(INBOX);
         self.starred_only.set(true);
+        self.selected_custom_label.set(None);
         self.set_view(View::Mail);
     }
 
@@ -930,6 +967,20 @@ impl AppState {
         self.account.set(None);
         self.folder.set(INBOX);
         self.starred_only.set(true);
+        self.selected_custom_label.set(None);
+        self.set_view(View::Mail);
+    }
+
+    pub fn go_custom_label(&mut self, label_id: u64) {
+        self.cancel_mark_read_timer();
+        self.unread_filter_selection.set(None);
+        self.clear_bulk_selection();
+        self.account.set(None);
+        self.folder.set(INBOX);
+        self.unread_only.set(false);
+        self.starred_only.set(false);
+        self.selected_custom_label.set(Some(label_id));
+        self.selected.set(None);
         self.set_view(View::Mail);
     }
 
@@ -1068,6 +1119,12 @@ impl AppState {
 
     pub fn is_expanded(&self, a: usize) -> bool {
         self.expanded.read().get(a).copied().unwrap_or(true)
+    }
+
+    pub fn set_all_expanded(&mut self, account_count: usize, expanded: bool) {
+        let mut account_expansion = self.expanded.write();
+        account_expansion.resize(account_count, true);
+        account_expansion.fill(expanded);
     }
 
     pub fn archive(&mut self, i: usize) {
@@ -1277,6 +1334,7 @@ impl AppState {
         let updated = {
             let mut settings = self.settings.write();
             update(&mut settings);
+            settings.normalize_custom_label_revisions(&previous);
             settings.clone()
         };
         if updated == previous {
@@ -1290,6 +1348,14 @@ impl AppState {
             return;
         }
         updated.save_to_disk();
+        if updated.custom_labels != previous.custom_labels {
+            self.store.write().set_custom_labels(&updated.custom_labels);
+            if *self.cache_ready.peek()
+                && let Some(writer) = self.cache_writer.peek().as_ref()
+            {
+                writer.save(self.store.read().cache_snapshot());
+            }
+        }
         if updated.auto_sync_interval() != previous.auto_sync_interval() {
             self.engine
                 .peek()

@@ -1,13 +1,13 @@
 use freya::prelude::*;
 
 use crate::{
-    data::{FOLDERS, LABELS},
+    data::FOLDERS,
     icons::*,
     mail::SPAM as SPAM_FOLDER,
     model::Summary,
     state::{AppState, View},
-    theme::{Rgb, DARK},
-    widgets::{badge, divider, dot, icon, IconButton},
+    theme::{DARK, Rgb},
+    widgets::{IconButton, badge, divider, dot, icon},
 };
 
 #[derive(PartialEq)]
@@ -26,7 +26,11 @@ impl Component for Sidebar {
         let in_mail = view == View::Mail;
         let accounts = state.store.read().accounts.clone();
         let account_indices = state.sidebar_account_indices();
-        let demo = state.store.read().demo;
+        let accounts_expanded = accounts
+            .iter()
+            .enumerate()
+            .any(|(index, _)| state.is_expanded(index));
+        let labels_expanded = *state.sidebar_labels_expanded.read();
         let dragged_account = use_state(|| None::<String>);
 
         let mut rows: Vec<Rect> = Vec::new();
@@ -66,6 +70,15 @@ impl Component for Sidebar {
         rows.push(rect().child(SectionHeader {
             title: "Accounts",
             show_add: true,
+            add_label: false,
+            open_labels: false,
+            show_toggle: true,
+            expanded: accounts_expanded,
+            on_toggle: {
+                let mut s_accounts = state;
+                let account_count = accounts.len();
+                (move |_| s_accounts.set_all_expanded(account_count, !accounts_expanded)).into()
+            },
             state: state.clone(),
         }));
 
@@ -135,21 +148,30 @@ impl Component for Sidebar {
             }
         }
 
-        // Labels are placeholder data for now, so they only appear in --demo.
-        if demo {
-            rows.push(rect().child(SectionHeader {
-                title: "Labels",
-                show_add: false,
-                state: state.clone(),
-            }));
-            for (name, color) in LABELS.iter() {
+        let custom_labels = state.settings.read().custom_labels.clone();
+        rows.push(rect().child(SectionHeader {
+            title: "Labels",
+            show_add: true,
+            add_label: true,
+            open_labels: true,
+            show_toggle: true,
+            expanded: labels_expanded,
+            on_toggle: {
+                let mut s_labels = state;
+                (move |_| s_labels.sidebar_labels_expanded.set(!labels_expanded)).into()
+            },
+            state: state.clone(),
+        }));
+        if labels_expanded {
+            for label in custom_labels {
+                let mut s_label = state;
                 rows.push(rect().child(Item {
-                    lead: Lead::Tinted(TAG, *color),
-                    text: name.to_string(),
-                    active: false,
-                    count: 0,
+                    lead: Lead::Tinted(TAG, label.color),
+                    text: label.name,
+                    active: in_mail && *state.selected_custom_label.read() == Some(label.id),
+                    count: state.custom_label_unread(label.id),
                     indent: 0.,
-                    on_press: EventHandler::new(|_| {}),
+                    on_press: (move |_| s_label.go_custom_label(label.id)).into(),
                 }));
             }
         }
@@ -258,35 +280,87 @@ enum Lead {
 struct SectionHeader {
     title: &'static str,
     show_add: bool,
+    add_label: bool,
+    open_labels: bool,
+    show_toggle: bool,
+    expanded: bool,
+    on_toggle: EventHandler<Event<PressEventData>>,
     state: AppState,
 }
 
 impl Component for SectionHeader {
     fn render(&self) -> impl IntoElement {
         let show_add = self.show_add;
+        let add_label = self.add_label;
+        let open_labels = self.open_labels;
+        let show_toggle = self.show_toggle;
+        let expanded = self.expanded;
+        let on_toggle = self.on_toggle.clone();
         let title = self.title;
         let state = self.state.clone();
         let _settings = state.settings.read();
-        let mut r = rect()
-            .width(Size::fill())
-            .horizontal()
-            .content(Content::Flex)
-            .cross_align(Alignment::Center)
-            .padding((14., 14., 4., 12.))
-            .child(
+        let title_element = if open_labels {
+            let s_labels = state.clone();
+            rect()
+                .cursor(freya::winit::window::CursorIcon::Pointer)
+                .on_press(move |_| s_labels.set_view(View::Labels))
+                .child(
+                    label()
+                        .text(title.to_string())
+                        .color(DARK.muted)
+                        .font_size(12.)
+                        .font_weight(FontWeight::BOLD),
+                )
+        } else {
+            rect().child(
                 label()
                     .text(title.to_string())
                     .color(DARK.muted)
                     .font_size(12.)
                     .font_weight(FontWeight::BOLD),
             )
+        };
+        let mut r = rect()
+            .width(Size::fill())
+            .horizontal()
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .padding((14., 14., 4., 12.))
+            .child(title_element)
             .child(rect().width(Size::flex(1.)));
+        if show_toggle {
+            r = r.child(IconButton {
+                bytes: if expanded {
+                    CHEVRON_DOWN
+                } else {
+                    CHEVRON_RIGHT
+                },
+                color: DARK.muted,
+                on_press: on_toggle,
+            });
+        }
+        if open_labels {
+            let s_labels = state;
+            r = r.child(IconButton {
+                bytes: SETTINGS,
+                color: DARK.muted,
+                on_press: (move |_| s_labels.set_view(View::Labels)).into(),
+            });
+        }
         if show_add {
-            let s_add = state;
+            let mut s_add = state;
             r = r.child(IconButton {
                 bytes: PLUS,
                 color: DARK.muted,
-                on_press: (move |_| s_add.set_view(View::AddAccount)).into(),
+                on_press: (move |_| {
+                    if add_label {
+                        s_add.update_settings(crate::settings_view::AppSettings::add_custom_label);
+                        s_add.set_view(View::Labels);
+                    } else {
+                        s_add.set_view(View::AddAccount);
+                    }
+                })
+                .into(),
             });
         }
         r

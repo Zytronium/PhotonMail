@@ -175,9 +175,8 @@ pub fn provider_hover(tint: Rgb) -> Fill {
             .borrow_mut()
             .entry(key)
             .or_insert_with(|| {
-                let blend = |base: u8, tint: u8| {
-                    ((base as u16 * 72 + tint as u16 * 28) / 100) as u8
-                };
+                let blend =
+                    |base: u8, tint: u8| ((base as u16 * 72 + tint as u16 * 28) / 100) as u8;
                 let base = (
                     blend(DARK.panel.0, tint.0),
                     blend(DARK.panel.1, tint.1),
