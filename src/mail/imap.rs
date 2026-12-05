@@ -8,9 +8,9 @@
 //!   round trips. The newest page is fetched and shown first, then older rows follow.
 //! * **Bodies on demand** (`BODY.PEEK[]`, so reading never sets `\Seen` by accident),
 //!   plus a small background prefetch of the newest INBOX messages so they open instantly.
-//! * **Incremental sync.** After the first pass we only ask for `UID last+1:*`, plus a
-//!   cheap `(UID FLAGS)` sweep over the window we already know to detect read/unread/starred
-//!   changes and deletions made by other clients. UIDVALIDITY is checked on every SELECT.
+//! * **Incremental sync.** After the first pass we only ask for new UIDs in bounded batches,
+//!   plus a `(UID FLAGS)` sweep over known UIDs to detect changes and deletions. UIDVALIDITY
+//!   is checked on every SELECT.
 //! * **Push, not poll.** IDLE on its own connection wakes the worker the moment the
 //!   server reports a change.
 //! * **User actions jump the queue.** Background work is split into small jobs, and
@@ -71,10 +71,9 @@ const REFRESH_AFTER: Duration = Duration::from_secs(20);
 const ICLOUD_MIN_AUTO_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Newest messages fetched first, so the list paints quickly.
-const FIRST_PAGE: u32 = 50;
-/// Most recent messages kept per folder after the first sync.
-const INBOX_LIMIT: u32 = 300;
-const OTHER_LIMIT: u32 = 100;
+const FIRST_PAGE: usize = 50;
+/// Bound individual header fetches while still syncing the complete mailbox.
+const HEADER_BATCH_SIZE: usize = 500;
 
 const PREFETCH_COUNT: usize = 20;
 const PREFETCH_MAX_SIZE: u32 = 512 * 1024;
@@ -563,17 +562,6 @@ fn map_folders(names: &[Name]) -> [Option<String>; 6] {
 // FETCH helpers
 // ---------------------------------------------------------------------------
 
-async fn fetch_seq(session: &mut Session, set: &str, query: &str) -> Res<Vec<Fetch>> {
-    io("FETCH", async {
-        session
-            .fetch(set, query)
-            .await?
-            .try_collect::<Vec<Fetch>>()
-            .await
-    })
-    .await
-}
-
 async fn fetch_uid(session: &mut Session, set: &str, query: &str) -> Res<Vec<Fetch>> {
     io("UID FETCH", async {
         session
@@ -732,19 +720,95 @@ fn make_auto_sync_timer(
 struct FolderState {
     uid_validity: Option<u32>,
     last_uid: u32,
-    /// uid → (unread, starred), for the window we hold. Used to diff flags and detect deletions.
+    /// uid → (unread, starred) for every message currently in the folder.
     known: BTreeMap<u32, (bool, bool)>,
     synced: bool,
     last_sync: Option<Instant>,
 }
 
-fn prune_known(known: &mut BTreeMap<u32, (bool, bool)>, keep_limit: usize) -> Vec<u32> {
-    let remove_count = known.len().saturating_sub(keep_limit);
-    let removed: Vec<u32> = known.keys().take(remove_count).copied().collect();
-    for uid in &removed {
-        known.remove(uid);
+fn uid_set(uids: &[u32]) -> String {
+    uids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn uid_batches(uids: &[u32]) -> Vec<String> {
+    uids.rchunks(HEADER_BATCH_SIZE).map(uid_set).collect()
+}
+
+fn initial_uid_batches(uids: &[u32]) -> Vec<String> {
+    let (older, newest) = uids.split_at(uids.len().saturating_sub(FIRST_PAGE));
+    newest
+        .rchunks(HEADER_BATCH_SIZE)
+        .chain(older.rchunks(HEADER_BATCH_SIZE))
+        .map(uid_set)
+        .collect()
+}
+
+fn uid_range_batches(after: u32, high_water: u32) -> Vec<String> {
+    if after >= high_water {
+        return Vec::new();
     }
-    removed
+
+    let mut first = after + 1;
+    let mut batches = Vec::new();
+    loop {
+        let last = first
+            .saturating_add(HEADER_BATCH_SIZE as u32 - 1)
+            .min(high_water);
+        batches.push(format!("{first}:{last}"));
+        if last == high_water {
+            break;
+        }
+        first = last + 1;
+    }
+    batches
+}
+
+fn apply_header_rows(
+    rows: Vec<HeaderRow>,
+    account: usize,
+    folder: usize,
+    known: &mut BTreeMap<u32, (bool, bool)>,
+    last_uid: &mut u32,
+    events: &async_channel::Sender<Event>,
+    new_rows: &mut Vec<HeaderRow>,
+    notify_new_mail: bool,
+) {
+    if rows.is_empty() {
+        return;
+    }
+
+    for row in &rows {
+        known.insert(row.uid, (row.unread, row.starred));
+        *last_uid = (*last_uid).max(row.uid);
+    }
+    new_rows.extend(rows.iter().cloned());
+
+    let notifications = if notify_new_mail && folder == INBOX {
+        rows.iter()
+            .filter(|row| row.unread)
+            .map(|row| NewMailMessage {
+                uid: row.uid,
+                from: row.from.clone(),
+                subject: row.subject.clone(),
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let _ = events.try_send(Event::Headers {
+        account,
+        folder,
+        rows,
+    });
+    if !notifications.is_empty() {
+        let _ = events.try_send(Event::NewMail {
+            account,
+            messages: notifications,
+        });
+    }
 }
 
 enum Job {
@@ -1519,55 +1583,52 @@ impl Worker {
         }
 
         if !st.synced || st.last_uid == 0 {
-            // First pass: newest page first (fast paint), then the rest of the window.
-            let limit = if f == INBOX { INBOX_LIMIT } else { OTHER_LIMIT };
-            let total = mailbox.exists;
-            let lowest = total.saturating_sub(limit - 1).max(1);
-            let split = total.saturating_sub(FIRST_PAGE - 1).max(lowest);
-
-            let mut ranges = vec![format!("{split}:*")];
-            if split > lowest {
-                ranges.push(format!("{lowest}:{}", split - 1));
-            }
-            for range in ranges {
-                let fetched = fetch_seq(session, &range, HEADER_QUERY).await?;
+            // Search UIDs so a large mailbox is fetched completely, newest messages first.
+            let mut uids: Vec<u32> = io("UID SEARCH ALL", session.uid_search("ALL"))
+                .await?
+                .into_iter()
+                .collect();
+            uids.sort_unstable();
+            for batch in initial_uid_batches(&uids) {
+                let fetched = fetch_uid(session, &batch, HEADER_QUERY).await?;
                 let rows: Vec<HeaderRow> = fetched
                     .iter()
                     .filter_map(|x| header_row(x, sent_like))
                     .collect();
-                for r in &rows {
-                    st.known.insert(r.uid, (r.unread, r.starred));
-                    st.last_uid = st.last_uid.max(r.uid);
-                }
-                if !rows.is_empty() {
-                    new_rows.extend(rows.iter().cloned());
-                    let _ = events.try_send(Event::Headers {
-                        account: index,
-                        folder: f,
-                        rows,
-                    });
-                }
+                apply_header_rows(
+                    rows,
+                    index,
+                    f,
+                    &mut st.known,
+                    &mut st.last_uid,
+                    &events,
+                    &mut new_rows,
+                    false,
+                );
             }
         } else {
             // Incremental pass.
-            // (a) Cheap flag sweep over the window we know: catches read/unread/starred
+            // (a) Cheap flag sweep over known UIDs: catches read/unread/starred
             //     changes and deletions made by other clients.
-            if let (Some(&lo), Some(&hi)) = (st.known.keys().next(), st.known.keys().next_back()) {
-                let flags = fetch_uid(session, &format!("{lo}:{hi}"), "(UID FLAGS)").await?;
+            let known_uids: Vec<u32> = st.known.keys().copied().collect();
+            if !known_uids.is_empty() {
                 let mut present = std::collections::HashSet::new();
                 let mut updates = Vec::new();
-                for fe in &flags {
-                    if let Some(uid) = fe.uid {
-                        present.insert(uid);
-                        let unread = is_unread(fe);
-                        let starred = is_starred(fe);
-                        if st
-                            .known
-                            .get(&uid)
-                            .is_some_and(|&old| old != (unread, starred))
-                        {
-                            st.known.insert(uid, (unread, starred));
-                            updates.push((uid, unread, starred));
+                for batch in uid_batches(&known_uids) {
+                    let flags = fetch_uid(session, &batch, "(UID FLAGS)").await?;
+                    for fe in &flags {
+                        if let Some(uid) = fe.uid {
+                            present.insert(uid);
+                            let unread = is_unread(fe);
+                            let starred = is_starred(fe);
+                            if st
+                                .known
+                                .get(&uid)
+                                .is_some_and(|&old| old != (unread, starred))
+                            {
+                                st.known.insert(uid, (unread, starred));
+                                updates.push((uid, unread, starred));
+                            }
                         }
                     }
                 }
@@ -1596,85 +1657,40 @@ impl Worker {
                 }
             }
 
-            // (b) Fetch only the newest window of new UIDs so a long-offline account cannot
-            //     create an unbounded header batch. UIDNEXT gives the current upper bound.
+            // (b) Fetch every new UID in bounded batches. UIDNEXT gives the current upper bound.
             let after = st.last_uid;
-            let keep_limit = if f == INBOX { INBOX_LIMIT } else { OTHER_LIMIT };
-            let (fetched, high_water) = if let Some(next_uid) = mailbox.uid_next {
+            let (batches, high_water) = if let Some(next_uid) = mailbox.uid_next {
                 let high_water = next_uid.saturating_sub(1);
-                if after >= high_water {
-                    (Vec::new(), high_water)
-                } else {
-                    let earliest_kept = high_water.saturating_sub(keep_limit - 1);
-                    let first_uid = earliest_kept.max(after.saturating_add(1));
-                    if first_uid > high_water {
-                        (Vec::new(), high_water)
-                    } else {
-                        (
-                            fetch_uid(session, &format!("{first_uid}:{high_water}"), HEADER_QUERY)
-                                .await?,
-                            high_water,
-                        )
-                    }
-                }
+                (uid_range_batches(after, high_water), high_water)
             } else {
-                // UIDNEXT is optional; sequence numbers still let us fetch a bounded newest page.
-                let first_sequence = mailbox.exists.saturating_sub(keep_limit - 1).max(1);
-                (
-                    fetch_seq(session, &format!("{first_sequence}:*"), HEADER_QUERY).await?,
-                    0,
-                )
+                let mut uids: Vec<u32> = io("UID SEARCH ALL", session.uid_search("ALL"))
+                    .await?
+                    .into_iter()
+                    .collect();
+                uids.retain(|uid| *uid > after);
+                uids.sort_unstable();
+                let high_water = uids.last().copied().unwrap_or(after);
+                (uid_batches(&uids), high_water)
             };
-            let rows: Vec<HeaderRow> = fetched
-                .iter()
-                .filter(|x| x.uid.is_some_and(|u| u > after))
-                .filter_map(|x| header_row(x, sent_like))
-                .collect();
-            st.last_uid = st.last_uid.max(high_water);
-            for r in &rows {
-                st.known.insert(r.uid, (r.unread, r.starred));
-                st.last_uid = st.last_uid.max(r.uid);
-            }
-            if !rows.is_empty() {
-                new_rows.extend(rows.iter().cloned());
-                let notifications = if f == INBOX {
-                    rows.iter()
-                        .filter(|row| row.unread)
-                        .map(|row| NewMailMessage {
-                            uid: row.uid,
-                            from: row.from.clone(),
-                            subject: row.subject.clone(),
-                        })
-                        .collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                };
-                let _ = events.try_send(Event::Headers {
-                    account: index,
-                    folder: f,
+            for batch in batches {
+                let fetched = fetch_uid(session, &batch, HEADER_QUERY).await?;
+                let rows: Vec<HeaderRow> = fetched
+                    .iter()
+                    .filter(|fetch| fetch.uid.is_some_and(|uid| uid > after))
+                    .filter_map(|fetch| header_row(fetch, sent_like))
+                    .collect();
+                apply_header_rows(
                     rows,
-                });
-                if !notifications.is_empty() {
-                    let _ = events.try_send(Event::NewMail {
-                        account: index,
-                        messages: notifications,
-                    });
-                }
+                    index,
+                    f,
+                    &mut st.known,
+                    &mut st.last_uid,
+                    &events,
+                    &mut new_rows,
+                    true,
+                );
             }
-        }
-
-        let keep_limit = if f == INBOX {
-            INBOX_LIMIT as usize
-        } else {
-            OTHER_LIMIT as usize
-        };
-        let removed = prune_known(&mut st.known, keep_limit);
-        if !removed.is_empty() {
-            let _ = events.try_send(Event::Removed {
-                account: index,
-                folder: f,
-                uids: removed,
-            });
+            st.last_uid = st.last_uid.max(high_water);
         }
 
         st.synced = true;
@@ -1970,19 +1986,47 @@ mod tests {
     }
 
     #[test]
-    fn recent_uid_window_prunes_only_oldest_uids() {
-        let mut known = BTreeMap::from([
-            (1, (true, false)),
-            (2, (false, true)),
-            (3, (true, false)),
-            (4, (false, false)),
-        ]);
-        let removed = prune_known(&mut known, 2);
-        assert_eq!(removed, vec![1, 2]);
-        assert_eq!(
-            known,
-            BTreeMap::from([(3, (true, false)), (4, (false, false))])
+    fn initial_sync_batches_cover_all_uids_and_start_with_the_newest_page() {
+        let uids: Vec<u32> = (1..=20_000).collect();
+        let batches = initial_uid_batches(&uids);
+        let newest_page = uid_set(&uids[uids.len() - FIRST_PAGE..]);
+
+        assert_eq!(batches.first(), Some(&newest_page));
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.split(',').count() <= HEADER_BATCH_SIZE)
         );
+
+        let mut fetched: Vec<u32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .split(',')
+                    .map(|uid| uid.parse().expect("numeric UID"))
+            })
+            .collect();
+        fetched.sort_unstable();
+        assert_eq!(fetched, uids);
+    }
+
+    #[test]
+    fn incremental_uid_ranges_cover_a_large_backlog_without_skipping_older_messages() {
+        let after = 100;
+        let high_water = 20_000;
+        let batches = uid_range_batches(after, high_water);
+
+        let fetched: Vec<u32> = batches
+            .iter()
+            .flat_map(|batch| {
+                let (first, last) = batch.split_once(':').expect("UID range");
+                first.parse::<u32>().expect("range start")..=last.parse::<u32>().expect("range end")
+            })
+            .collect();
+
+        assert_eq!(batches.len(), 40);
+        assert_eq!(fetched, (after + 1..=high_water).collect::<Vec<_>>());
+        assert!(uid_range_batches(high_water, high_water).is_empty());
     }
 
     #[test]
