@@ -156,6 +156,20 @@ pub struct Store {
     body_cache_clock: u64,
 }
 
+/// A cache snapshot being built a few mails at a time.
+pub struct CacheSnapshotBuilder {
+    order: Vec<(usize, usize, u32)>,
+    cursor: usize,
+    body_bytes_left: usize,
+    emails: Vec<CachedEmail>,
+}
+
+impl CacheSnapshotBuilder {
+    pub fn finish(self) -> EmailCache {
+        EmailCache::new(self.emails)
+    }
+}
+
 impl Store {
     /// Real accounts from disk. Each starts as "Connecting…" until its worker reports.
     pub fn from_configs(configs: &[AccountConfig]) -> Self {
@@ -380,14 +394,14 @@ impl Store {
                 if let Some(&i) = self.index.get(&(account, folder, uid)) {
                     match result {
                         Ok(BodyData {
-                            content_type,
-                            text,
-                            source,
-                            preview,
-                            attachments,
-                            references,
-                            cacheable,
-                        }) => {
+                               content_type,
+                               text,
+                               source,
+                               preview,
+                               attachments,
+                               references,
+                               cacheable,
+                           }) => {
                             let body_unsubscribe_url =
                                 if cacheable && content_type == MailContentType::Html {
                                     crate::mail::parse::body_unsubscribe_url(&text)
@@ -466,6 +480,11 @@ impl Store {
             }
         }
         false
+    }
+
+    /// Current index of the mail with this identity, in O(1).
+    pub fn index_of(&self, account: usize, folder: usize, uid: u32) -> Option<usize> {
+        self.index.get(&(account, folder, uid)).copied()
     }
 
     fn upsert(&mut self, account: usize, folder: usize, row: HeaderRow) {
@@ -707,104 +726,139 @@ impl Store {
         self.enforce_body_cache_budget();
     }
 
+    /// The whole cache in one go. Fine for tests and small stores; the app uses the
+    /// incremental builder below so a big mailbox never stalls the UI.
     pub fn cache_snapshot(&self) -> EmailCache {
-        let mut order: Vec<usize> = self
+        let mut builder = self.begin_cache_snapshot();
+        while !self.advance_cache_snapshot(&mut builder, usize::MAX) {}
+        builder.finish()
+    }
+
+    /// Starts an incremental cache snapshot: fixes the (newest first) order of the mails to
+    /// save. Mails are identified by (account, folder, uid) rather than index, so removals
+    /// and compaction while the snapshot is being built cannot point it at the wrong mail.
+    pub fn begin_cache_snapshot(&self) -> CacheSnapshotBuilder {
+        let mut order: Vec<(i64, usize, usize, u32)> = self
             .mails
             .iter()
-            .enumerate()
-            .filter(|(_, mail)| !mail.removed && mail.uid != 0)
-            .map(|(index, _)| index)
+            .filter(|mail| !mail.removed && mail.uid != 0)
+            .map(|mail| (mail.ts, mail.account, mail.folder, mail.uid))
             .collect();
-        order.sort_by_key(|&index| Reverse(self.mails[index].ts));
+        order.sort_by_key(|&(ts, ..)| Reverse(ts));
+        CacheSnapshotBuilder {
+            order: order
+                .into_iter()
+                .map(|(_, account, folder, uid)| (account, folder, uid))
+                .collect(),
+            cursor: 0,
+            body_bytes_left: MAX_PERSISTED_BODY_BYTES,
+            emails: Vec::new(),
+        }
+    }
 
-        let mut body_bytes_left = MAX_PERSISTED_BODY_BYTES;
-        let emails = order
-            .into_iter()
-            .filter_map(|index| {
-                let mail = &self.mails[index];
-                let account_id = self.accounts.get(mail.account)?.id.clone();
-                let body = match &mail.body {
-                    BodyState::Loaded {
-                        content_type,
-                        text,
-                        source,
-                    } if mail.body_cacheable && text.len() <= body_bytes_left => {
-                        body_bytes_left -= text.len();
-                        let source = if source.len() <= body_bytes_left {
-                            body_bytes_left -= source.len();
-                            source.to_vec()
-                        } else {
-                            Vec::new()
-                        };
-                        let attachments = mail
-                            .attachments
-                            .iter()
-                            .map(|attachment| {
-                                let data = attachment.data.as_ref().and_then(|data| {
-                                    if data.len() <= body_bytes_left {
-                                        body_bytes_left -= data.len();
-                                        Some(data.clone())
-                                    } else {
-                                        None
-                                    }
-                                });
-                                CachedAttachment {
-                                    name: attachment.name.clone(),
-                                    size: attachment.size,
-                                    content_type: attachment.content_type.clone(),
-                                    data,
-                                    content_id: attachment.content_id.clone(),
-                                }
-                            })
-                            .collect();
-                        Some(CachedBody {
-                            content_type: *content_type,
-                            text: text.to_string(),
-                            source,
-                            attachments,
-                        })
-                    }
-                    _ => None,
+    /// Converts up to `max` more mails. Returns true once every mail has been converted.
+    pub fn advance_cache_snapshot(&self, builder: &mut CacheSnapshotBuilder, max: usize) -> bool {
+        let end = builder.cursor.saturating_add(max).min(builder.order.len());
+        for position in builder.cursor..end {
+            let (account, folder, uid) = builder.order[position];
+            let Some(&index) = self.index.get(&(account, folder, uid)) else {
+                continue;
+            };
+            let Some(mail) = self.mails.get(index) else {
+                continue;
+            };
+            if mail.removed {
+                continue;
+            }
+            if let Some(email) = self.cached_email(mail, &mut builder.body_bytes_left) {
+                builder.emails.push(email);
+            }
+        }
+        builder.cursor = end;
+        builder.cursor >= builder.order.len()
+    }
+
+    fn cached_email(&self, mail: &Mail, body_bytes_left: &mut usize) -> Option<CachedEmail> {
+        let account_id = self.accounts.get(mail.account)?.id.clone();
+        let body = match &mail.body {
+            BodyState::Loaded {
+                content_type,
+                text,
+                source,
+            } if mail.body_cacheable && text.len() <= *body_bytes_left => {
+                *body_bytes_left -= text.len();
+                let source = if source.len() <= *body_bytes_left {
+                    *body_bytes_left -= source.len();
+                    source.to_vec()
+                } else {
+                    Vec::new()
                 };
-                let mut custom_label_ids: Vec<_> = mail.custom_label_ids.iter().copied().collect();
-                custom_label_ids.sort_unstable();
-                Some(CachedEmail {
-                    account_id,
-                    folder: mail.folder,
-                    uid: mail.uid,
-                    unread: mail.unread,
-                    starred: mail.starred,
-                    from: mail.from.clone(),
-                    from_email: mail.from_email.clone(),
-                    to: mail.to.clone(),
-                    to_email: mail.to_email.clone(),
-                    cc_email: mail.cc_email.clone(),
-                    bcc_email: mail.bcc_email.clone(),
-                    reply_to: mail.reply_to.clone(),
-                    mailing_list: mail.mailing_list,
-                    unsubscribe_url: mail.unsubscribe_url.clone(),
-                    subject: mail.subject.clone(),
-                    preview: if mail.body_cacheable {
-                        mail.preview.clone()
-                    } else {
-                        "OpenPGP-encrypted message".to_string()
-                    },
-                    body,
-                    date: mail.date.clone(),
-                    ts: mail.ts,
-                    message_id: mail.message_id.clone(),
-                    in_reply_to: mail.in_reply_to.clone(),
-                    references: if mail.body_cacheable {
-                        mail.references.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    custom_label_ids,
-                    label_rule_revisions: mail.label_rule_revisions.clone(),
+                let attachments = mail
+                    .attachments
+                    .iter()
+                    .map(|attachment| {
+                        let data = attachment.data.as_ref().and_then(|data| {
+                            if data.len() <= *body_bytes_left {
+                                *body_bytes_left -= data.len();
+                                Some(data.clone())
+                            } else {
+                                None
+                            }
+                        });
+                        CachedAttachment {
+                            name: attachment.name.clone(),
+                            size: attachment.size,
+                            content_type: attachment.content_type.clone(),
+                            data,
+                            content_id: attachment.content_id.clone(),
+                        }
+                    })
+                    .collect();
+                Some(CachedBody {
+                    content_type: *content_type,
+                    text: text.to_string(),
+                    source,
+                    attachments,
                 })
-            })
-            .collect();
-        EmailCache::new(emails)
+            }
+            _ => None,
+        };
+        let mut custom_label_ids: Vec<_> = mail.custom_label_ids.iter().copied().collect();
+        custom_label_ids.sort_unstable();
+        Some(CachedEmail {
+            account_id,
+            folder: mail.folder,
+            uid: mail.uid,
+            unread: mail.unread,
+            starred: mail.starred,
+            from: mail.from.clone(),
+            from_email: mail.from_email.clone(),
+            to: mail.to.clone(),
+            to_email: mail.to_email.clone(),
+            cc_email: mail.cc_email.clone(),
+            bcc_email: mail.bcc_email.clone(),
+            reply_to: mail.reply_to.clone(),
+            mailing_list: mail.mailing_list,
+            unsubscribe_url: mail.unsubscribe_url.clone(),
+            subject: mail.subject.clone(),
+            preview: if mail.body_cacheable {
+                mail.preview.clone()
+            } else {
+                "OpenPGP-encrypted message".to_string()
+            },
+            body,
+            date: mail.date.clone(),
+            ts: mail.ts,
+            message_id: mail.message_id.clone(),
+            in_reply_to: mail.in_reply_to.clone(),
+            references: if mail.body_cacheable {
+                mail.references.clone()
+            } else {
+                Vec::new()
+            },
+            custom_label_ids,
+            label_rule_revisions: mail.label_rule_revisions.clone(),
+        })
     }
 
     /// Drop a message from view right away (archive/trash) without losing its index.
@@ -876,11 +930,11 @@ impl Store {
                     text.len()
                         + source.len()
                         + mail
-                            .attachments
-                            .iter()
-                            .filter_map(|attachment| attachment.data.as_ref())
-                            .map(Vec::len)
-                            .sum::<usize>(),
+                        .attachments
+                        .iter()
+                        .filter_map(|attachment| attachment.data.as_ref())
+                        .map(Vec::len)
+                        .sum::<usize>(),
                 ),
                 _ => None,
             })

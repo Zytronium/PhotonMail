@@ -17,6 +17,7 @@ mod message_list;
 mod model;
 mod pane_divider;
 mod pgp;
+mod profile;
 mod reader;
 mod settings_view;
 mod sidebar;

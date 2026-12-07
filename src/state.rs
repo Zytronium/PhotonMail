@@ -79,6 +79,8 @@ pub struct AppState {
     pub folder: State<usize>,
     pub selected: State<Option<usize>>,
     pub bulk_selected: State<HashSet<usize>>,
+    /// Mail indices on the message list page currently shown (at most one page).
+    pub visible_page: State<Vec<usize>>,
     pub store: State<Store>,        // accounts + message headers/bodies
     pub engine: State<Engine>,      // channel to the background IMAP workers
     pub expanded: State<Vec<bool>>, // per-account sidebar group (missing = open)
@@ -121,6 +123,8 @@ pub struct AppState {
     /// Set of message indices that have their quoted text expanded.
     pub quoted_expanded: State<std::collections::HashSet<usize>>,
     cache_ready: State<bool>,
+    /// Set when the store changed in a way worth persisting; the cache saver picks it up.
+    cache_save_requested: State<bool>,
     synced_folders: State<HashSet<(usize, usize)>>,
     reset_folders: State<HashSet<(usize, usize)>>,
 }
@@ -230,6 +234,7 @@ pub fn use_app_state() -> AppState {
         folder: use_state(|| 0),
         selected: use_state(|| None),
         bulk_selected: use_state(HashSet::new),
+        visible_page: use_state(Vec::new),
         store,
         engine,
         expanded: use_state(Vec::new),
@@ -270,6 +275,7 @@ pub fn use_app_state() -> AppState {
         compose_pre_gen: use_state(|| 0),
         quoted_expanded: use_state(|| std::collections::HashSet::new()),
         cache_ready: use_state(|| false),
+        cache_save_requested: use_state(|| false),
         synced_folders: use_state(HashSet::new),
         reset_folders: use_state(HashSet::new),
     };
@@ -288,7 +294,7 @@ pub fn use_app_state() -> AppState {
     app
 }
 
-fn start_cache_load(app: AppState, writer: CacheWriter) {
+fn start_cache_load(app: AppState, _writer: CacheWriter) {
     let cache_rx = crate::cache::load_async();
     spawn(async move {
         let mut app = app;
@@ -303,9 +309,45 @@ fn start_cache_load(app: AppState, writer: CacheWriter) {
         let labels = app.settings.peek().custom_labels.clone();
         app.store.write().set_custom_labels(&labels);
         app.cache_ready.set(true);
-        writer.save(app.store.read().cache_snapshot());
+        app.request_cache_save();
     });
 }
+
+/// Saves the email cache without stalling the UI. Mail events used to snapshot the whole
+/// mailbox on the UI thread every time (100-300 ms each with tens of thousands of emails).
+/// Now events only raise a flag, and this task, at most every few seconds, builds the
+/// snapshot a small slice at a time, yielding between slices, and hands the finished
+/// snapshot to the writer thread. The snapshot is eventually consistent: anything that
+/// changes while it is built raises the flag again and is picked up by the next one.
+fn start_cache_saver(app: AppState, writer: CacheWriter) {
+    spawn(async move {
+        let mut app = app;
+        loop {
+            futures_timer::Delay::new(Duration::from_secs(3)).await;
+            if !*app.cache_save_requested.peek() || !*app.cache_ready.peek() {
+                continue;
+            }
+            app.cache_save_requested.set(false);
+            let mut builder = app.store.peek().begin_cache_snapshot();
+            loop {
+                let done = {
+                    let _span = crate::profile::span("cache snapshot slice");
+                    app.store
+                        .peek()
+                        .advance_cache_snapshot(&mut builder, CACHE_SNAPSHOT_SLICE)
+                };
+                if done {
+                    break;
+                }
+                futures_timer::Delay::new(Duration::from_millis(8)).await;
+            }
+            writer.save(builder.finish());
+        }
+    });
+}
+
+/// Mails converted per slice of an incremental cache snapshot.
+const CACHE_SNAPSHOT_SLICE: usize = 150;
 
 /// Runs on the UI thread as a Freya task: waits for events from the IMAP workers
 /// and applies them to the store, which re-renders whatever reads it.
@@ -315,6 +357,9 @@ fn start_event_pump(app: AppState, cache_writer: Option<CacheWriter>) {
     let notification_channels = GlobalContexts::get().get_context::<NotificationChannels>();
     let notification_target_rx = notification_channels.target_rx.clone();
     let mut navigation_app = app;
+    if let Some(writer) = cache_writer.clone() {
+        start_cache_saver(app, writer);
+    }
     spawn(async move {
         while let Ok(target) = notification_target_rx.recv().await {
             open_notification_mail(&mut navigation_app, target);
@@ -324,6 +369,7 @@ fn start_event_pump(app: AppState, cache_writer: Option<CacheWriter>) {
     spawn(async move {
         let mut app = app;
         while let Ok(event) = rx.recv().await {
+            let _pump_span = crate::profile::span("pump event");
             let should_save_cache = matches!(
                 &event,
                 crate::mail::Event::Headers { .. }
@@ -400,8 +446,8 @@ fn start_event_pump(app: AppState, cache_writer: Option<CacheWriter>) {
                         pending_sends.retain(|pending| {
                             pending.account != *index
                                 && pending
-                                    .draft_origin
-                                    .is_none_or(|(account, _)| account != *index)
+                                .draft_origin
+                                .is_none_or(|(account, _)| account != *index)
                         });
                         for pending in pending_sends.iter_mut() {
                             if pending.account > *index {
@@ -447,8 +493,8 @@ fn start_event_pump(app: AppState, cache_writer: Option<CacheWriter>) {
                 let settings = app.settings.peek().clone();
                 if !*is_app_focused.read()
                     && account_id
-                        .as_deref()
-                        .is_some_and(|id| settings.notifications_for_account(id))
+                    .as_deref()
+                    .is_some_and(|id| settings.notifications_for_account(id))
                 {
                     let (summary, body) = new_mail_notification(messages);
                     let sound = settings.notification_sound;
@@ -585,11 +631,9 @@ fn start_event_pump(app: AppState, cache_writer: Option<CacheWriter>) {
                 app.folder.set(INBOX);
                 app.set_view(View::Mail);
             }
-            if should_save_cache
-                && *app.cache_ready.peek()
-                && let Some(writer) = &cache_writer
-            {
-                writer.save(app.store.read().cache_snapshot());
+            if should_save_cache && *app.cache_ready.peek() && cache_writer.is_some() {
+                // Just note that a save is due; the saver builds it in small slices.
+                app.request_cache_save();
             }
         }
     });
@@ -717,6 +761,24 @@ pub fn preview_notification_sound(sound: NotificationSound) {
     }
 }
 
+fn mail_in_folder_view(
+    mail: &Mail,
+    account: Option<usize>,
+    folder: usize,
+    unread_only: bool,
+    starred_only: bool,
+    retained_unread_mail: Option<(usize, usize, u32)>,
+) -> bool {
+    !mail.removed
+        && (!starred_only || mail.starred)
+        && (starred_only || mail.folder == folder)
+        && account.map_or(true, |a| mail.account == a)
+        && (!unread_only
+        || mail.unread
+        || retained_unread_mail == Some((mail.account, mail.folder, mail.uid)))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn visible_mail_indices(
     mails: &[Mail],
     account: Option<usize>,
@@ -725,41 +787,124 @@ fn visible_mail_indices(
     starred_only: bool,
     retained_unread_mail: Option<(usize, usize, u32)>,
 ) -> Vec<usize> {
-    let mut visible: Vec<usize> = mails
-        .iter()
-        .enumerate()
-        .filter(|(_, mail)| {
-            !mail.removed
-                && (!starred_only || mail.starred)
-                && (starred_only || mail.folder == folder)
-                && account.map_or(true, |a| mail.account == a)
-                && (!unread_only
-                    || mail.unread
-                    || retained_unread_mail == Some((mail.account, mail.folder, mail.uid)))
-        })
-        .map(|(index, _)| index)
-        .collect();
+    let mut visible = visible_mail_indices_unsorted(
+        mails,
+        account,
+        folder,
+        unread_only,
+        starred_only,
+        retained_unread_mail,
+    );
     visible.sort_by_key(|&index| Reverse((mails[index].ts, mails[index].uid)));
     visible
 }
 
+/// The mails in a view, in store order (no sorting).
+fn visible_mail_indices_unsorted(
+    mails: &[Mail],
+    account: Option<usize>,
+    folder: usize,
+    unread_only: bool,
+    starred_only: bool,
+    retained_unread_mail: Option<(usize, usize, u32)>,
+) -> Vec<usize> {
+    mails
+        .iter()
+        .enumerate()
+        .filter(|(_, mail)| {
+            mail_in_folder_view(
+                mail,
+                account,
+                folder,
+                unread_only,
+                starred_only,
+                retained_unread_mail,
+            )
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Rows `page * per_page ..` of `indices` in newest-first order, without sorting all of
+/// them: a partial selection is O(n), a full sort is O(n log n) on every render.
+/// Ties keep store order, matching the stable sort in `visible_mail_indices`.
+fn newest_first_page(
+    mails: &[Mail],
+    mut indices: Vec<usize>,
+    page: usize,
+    per_page: usize,
+) -> (usize, Vec<usize>) {
+    let total = indices.len();
+    let end = page.saturating_add(1).saturating_mul(per_page).min(total);
+    let start = (page * per_page).min(end);
+    if end == 0 {
+        return (total, Vec::new());
+    }
+    let key = |&index: &usize| (Reverse((mails[index].ts, mails[index].uid)), index);
+    if end < total {
+        indices.select_nth_unstable_by_key(end - 1, key);
+        indices.truncate(end);
+    }
+    indices.sort_by_key(key);
+    (total, indices.split_off(start))
+}
+
+/// Case-insensitive substring test that never allocates. `needle` must already be
+/// lowercase. ASCII needles compare bytes directly (safe on UTF-8 because ASCII bytes never
+/// occur inside multi-byte sequences); other needles fall back to `to_lowercase`.
+pub(crate) fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if !needle.is_ascii() {
+        return haystack.to_lowercase().contains(needle);
+    }
+    let hay = haystack.as_bytes();
+    let pat = needle.as_bytes();
+    if pat.len() > hay.len() {
+        return false;
+    }
+    let first = pat[0];
+    let last_start = hay.len() - pat.len();
+    let mut i = 0;
+    while i <= last_start {
+        if hay[i].to_ascii_lowercase() == first
+            && hay[i + 1..i + pat.len()]
+            .iter()
+            .zip(&pat[1..])
+            .all(|(h, p)| h.to_ascii_lowercase() == *p)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `query` must already be trimmed and lowercase.
 pub(crate) fn mail_matches_search_query(mail: &Mail, query: &str) -> bool {
-    let subject_match = mail.subject.to_lowercase().contains(query);
-    let from_match =
-        mail.from.to_lowercase().contains(query) || mail.from_email.to_lowercase().contains(query);
-    let to_match =
-        mail.to.to_lowercase().contains(query) || mail.to_email.to_lowercase().contains(query);
-    let preview_match = mail.preview.to_lowercase().contains(query);
-    let body_match = match &mail.body {
-        BodyState::Loaded { text, .. } => text.to_lowercase().contains(query),
+    contains_ignore_case(&mail.subject, query)
+        || contains_ignore_case(&mail.from, query)
+        || contains_ignore_case(&mail.from_email, query)
+        || contains_ignore_case(&mail.to, query)
+        || contains_ignore_case(&mail.to_email, query)
+        || contains_ignore_case(&mail.preview, query)
+        || match &mail.body {
+        BodyState::Loaded { text, .. } => contains_ignore_case(text, query),
         _ => false,
-    };
-    subject_match || from_match || to_match || preview_match || body_match
+    }
 }
 
 impl AppState {
     /// Mails in the current account + folder, or starred mail for the selected account scope.
     pub fn visible(&self) -> Vec<usize> {
+        let (_, all) = self.visible_page_of(0, usize::MAX / 2);
+        all
+    }
+
+    /// Total number of mails in the current view and one newest-first page of them
+    /// (`page` counts from 0). Much cheaper than `visible()` for big mailboxes.
+    pub fn visible_page_of(&self, page: usize, per_page: usize) -> (usize, Vec<usize>) {
         let folder = *self.folder.read();
         let unread_only = *self.unread_only.read();
         let starred_only = *self.starred_only.read();
@@ -769,25 +914,29 @@ impl AppState {
         } else {
             None
         };
+        let _span = crate::profile::span("visible_page_of");
         let store = self.store.read();
-        if let Some(label_id) = *self.selected_custom_label.read() {
-            return visible_mail_indices(&store.mails, None, folder, false, false, None)
+        let unsorted = if let Some(label_id) = *self.selected_custom_label.read() {
+            visible_mail_indices_unsorted(&store.mails, None, folder, false, false, None)
                 .into_iter()
                 .filter(|&index| store.mails[index].custom_label_ids.contains(&label_id))
-                .collect();
-        }
-        visible_mail_indices(
-            &store.mails,
-            account,
-            folder,
-            unread_only,
-            starred_only,
-            retained_unread_mail,
-        )
+                .collect()
+        } else {
+            visible_mail_indices_unsorted(
+                &store.mails,
+                account,
+                folder,
+                unread_only,
+                starred_only,
+                retained_unread_mail,
+            )
+        };
+        newest_first_page(&store.mails, unsorted, page, per_page)
     }
 
     /// Filter visible mails by a search query, checking subject, sender, recipient,
     /// preview text, and loaded body content.
+    #[allow(dead_code)]
     pub fn search_visible(&self, query: &str) -> Vec<usize> {
         let query = query.trim().to_lowercase();
         if query.is_empty() {
@@ -802,16 +951,44 @@ impl AppState {
             .collect()
     }
 
-    /// Return the currently visible mails, filtered by the active search query if any.
-    /// Use this instead of `visible()` when the search bar might have text.
+    /// The mails on the message list page currently shown (at most one page), for keyboard
+    /// navigation. Never scans the mailbox, so it is safe to call on every key press.
     pub fn filtered_visible(&self) -> Vec<usize> {
-        let query = self.search_query.peek();
-        self.search_visible(&query)
+        self.visible_page.peek().clone()
     }
 
-    /// The selected mail, if it's in the current view (respects search filter).
+    /// Whether mail `i` belongs to the current view and matches the active search. O(1).
+    fn mail_in_current_view(&self, i: usize) -> bool {
+        let folder = *self.folder.read();
+        let unread_only = *self.unread_only.read();
+        let starred_only = *self.starred_only.read();
+        let account = *self.account.read();
+        let store = self.store.read();
+        let Some(mail) = store.mails.get(i) else {
+            return false;
+        };
+        let in_view = if let Some(label_id) = *self.selected_custom_label.read() {
+            mail_in_folder_view(mail, None, folder, false, false, None)
+                && mail.custom_label_ids.contains(&label_id)
+        } else {
+            let retained = if unread_only {
+                *self.unread_filter_selection.read()
+            } else {
+                None
+            };
+            mail_in_folder_view(mail, account, folder, unread_only, starred_only, retained)
+        };
+        if !in_view {
+            return false;
+        }
+        let query = self.search_query.peek().trim().to_lowercase();
+        query.is_empty() || mail_matches_search_query(mail, &query)
+    }
+
+    /// The selected mail, if it's in the current view (respects search filter). Stays open
+    /// when the list moves to another page.
     pub fn open(&self) -> Option<usize> {
-        visible_selection(*self.selected.read(), &self.filtered_visible())
+        (*self.selected.read()).filter(|&i| self.mail_in_current_view(i))
     }
 
     pub fn is_unread(&self, i: usize) -> bool {
@@ -1005,6 +1182,14 @@ impl AppState {
             self.unread_filter_selection.set(None);
             self.clear_bulk_selection();
             self.unread_only.set(unread_only);
+        }
+    }
+
+    /// Ask the cache saver to persist the store soon.
+    pub fn request_cache_save(&self) {
+        let mut requested = self.cache_save_requested;
+        if !*requested.peek() {
+            requested.set(true);
         }
     }
 
@@ -1350,10 +1535,8 @@ impl AppState {
         updated.save_to_disk();
         if updated.custom_labels != previous.custom_labels {
             self.store.write().set_custom_labels(&updated.custom_labels);
-            if *self.cache_ready.peek()
-                && let Some(writer) = self.cache_writer.peek().as_ref()
-            {
-                writer.save(self.store.read().cache_snapshot());
+            if *self.cache_ready.peek() && self.cache_writer.peek().is_some() {
+                self.request_cache_save();
             }
         }
         if updated.auto_sync_interval() != previous.auto_sync_interval() {
@@ -1594,7 +1777,7 @@ fn show_notification_and_wait(
         "default".to_owned().into(),
         "Open Photon Mail".to_owned().into(),
     ])
-    .expect("notification action list must have string values");
+        .expect("notification action list must have string values");
     let hints = MessageItem::Array(
         MessageItemArray::new(Vec::new(), "a{sv}".into())
             .expect("empty notification hints must be a dictionary"),
@@ -1649,8 +1832,8 @@ fn show_notification_and_wait(
                 {
                     if *signal_id == notification_id
                         && is_notification_open_response(&NotificationResponse::Action(
-                            action.clone(),
-                        ))
+                        action.clone(),
+                    ))
                     {
                         let _ = notification_channels.open_tx.try_send(activation_token);
                         if let Some(target) = target {
@@ -1839,6 +2022,7 @@ mod notification_tests {
     }
 }
 
+#[cfg(test)]
 fn visible_selection(selected: Option<usize>, visible: &[usize]) -> Option<usize> {
     selected.filter(|selected| visible.contains(selected))
 }

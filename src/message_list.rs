@@ -1,10 +1,18 @@
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
 
 use freya::prelude::*;
 use freya_components::{
     input::InputColorsThemePartial,
     menu::{MenuContainerThemePartial, MenuItemThemePartial},
-    scrollviews::{ScrollConfig, VirtualScrollView, use_scroll_controller},
 };
 
 use crate::{
@@ -14,25 +22,29 @@ use crate::{
         ARCHIVE as ARCHIVE_FOLDER, DRAFTS, INBOX as INBOX_FOLDER, SENT, SPAM as SPAM_FOLDER,
         TRASH as TRASH_FOLDER,
     },
-    state::{AppState, bulk_toggle_target, mail_matches_search_query},
+    model::Store,
+    state::{AppState, bulk_toggle_target, contains_ignore_case},
     theme::DARK,
     widgets::{Chip, ProfileAvatar, divider, dot, icon},
 };
 
-const EMAILS_PER_PAGE: usize = 50;
-/// The loaded window moves when the first visible row is within this many rows of its top
-/// (and there are newer messages)...
-const NEWER_TRIGGER_TOP_ROW: usize = 6;
-/// ...or within this many rows of its bottom (and there are older messages). The viewport
-/// must be shorter than `EMAILS_PER_PAGE - OLDER_TRIGGER_TOP_ROWS_FROM_END` rows (~34),
-/// so the window always moves well before the user can reach unloaded rows.
-const OLDER_TRIGGER_TOP_ROWS_FROM_END: usize = 16;
-/// When the window moves it is placed so the first visible row sits at this window row,
-/// i.e. far from both triggers, which also makes large jumps (dragging the scrollbar)
-/// a single move.
-const WINDOW_ANCHOR_ROW: usize = 20;
-const SEARCH_BATCH_SIZE: usize = 100;
+/// Emails per page. Only this many rows are ever built.
+const EMAILS_PER_PAGE: usize = 25;
 const MESSAGE_ROW_HEIGHT: f32 = 90.;
+
+/// How the search is paced. The scanning itself runs on a worker thread, so the UI task
+/// only (a) copies a small chunk of mail headers to the worker, (b) collects hits, and
+/// (c) sleeps. Chunks in flight are capped, so memory stays flat however many emails
+/// there are: a chunk's copies are dropped as soon as the worker has checked it.
+const CHUNK_SIZE: usize = 128;
+const MAX_IN_FLIGHT: usize = 3;
+const FIRST_PAGE_POLL: Duration = Duration::from_millis(10);
+const BACKGROUND_POLL: Duration = Duration::from_millis(25);
+/// Once the first page is full the worker rests this long after every chunk.
+const BACKGROUND_WORKER_REST: Duration = Duration::from_millis(2);
+/// Once the first page is full, new matches only reach the UI this often. Every publish
+/// re-renders the list, and the page count doesn't need to move faster than this.
+const PUBLISH_EVERY: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct SearchScope {
@@ -80,6 +92,67 @@ fn search_candidates(state: AppState, indices: &[usize]) -> Vec<SearchCandidate>
         .collect()
 }
 
+/// The searchable parts of one mail. Bodies are shared (`Arc`), the rest is copied; a
+/// document lives only until the worker has checked it.
+struct SearchDoc {
+    index: usize,
+    fields: [String; 6],
+    body: Option<Arc<str>>,
+}
+
+fn doc_matches(doc: &SearchDoc, query: &str) -> bool {
+    doc.fields
+        .iter()
+        .any(|field| contains_ignore_case(field, query))
+        || doc
+        .body
+        .as_ref()
+        .is_some_and(|body| contains_ignore_case(body, query))
+}
+
+fn build_chunk(store: &Store, candidates: &[SearchCandidate]) -> Vec<SearchDoc> {
+    candidates
+        .iter()
+        .filter_map(|candidate| {
+            // Indices shift when mail is removed, so confirm the candidate is still where
+            // it was and otherwise find it through the store's O(1) index.
+            let index = if candidate.uid == 0
+                || store.mails.get(candidate.index).is_some_and(|mail| {
+                mail.account == candidate.account
+                    && mail.folder == candidate.folder
+                    && mail.uid == candidate.uid
+            }) {
+                candidate.index
+            } else {
+                store.index_of(candidate.account, candidate.folder, candidate.uid)?
+            };
+            let mail = store.mails.get(index)?;
+            if mail.removed {
+                return None;
+            }
+            Some(SearchDoc {
+                index,
+                fields: [
+                    mail.subject.clone(),
+                    mail.from.clone(),
+                    mail.from_email.clone(),
+                    mail.to.clone(),
+                    mail.to_email.clone(),
+                    mail.preview.clone(),
+                ],
+                body: match &mail.body {
+                    crate::model::BodyState::Loaded { text, .. } => Some(text.clone()),
+                    _ => None,
+                },
+            })
+        })
+        .collect()
+}
+
+/// Searches every candidate without blocking the UI: the matching runs on a worker thread
+/// that is fed small chunks and stops as soon as this task ends (a new search or a changed
+/// view drops the channels). Non-matches are discarded the moment they are checked; only
+/// the indices of matches are kept.
 fn start_progressive_search(
     state: AppState,
     mut progress: State<SearchProgress>,
@@ -87,51 +160,90 @@ fn start_progressive_search(
     generation: u64,
     candidates: Vec<SearchCandidate>,
 ) {
+    let (doc_tx, doc_rx) = mpsc::sync_channel::<Vec<SearchDoc>>(MAX_IN_FLIGHT + 1);
+    let (hit_tx, hit_rx) = mpsc::channel::<Vec<usize>>();
+    let relaxed = Arc::new(AtomicBool::new(false));
+    {
+        let query = query.clone();
+        let relaxed = relaxed.clone();
+        thread::spawn(move || {
+            while let Ok(docs) = doc_rx.recv() {
+                let hits = docs
+                    .iter()
+                    .filter(|doc| doc_matches(doc, &query))
+                    .map(|doc| doc.index)
+                    .collect::<Vec<_>>();
+                drop(docs);
+                // Always reply, even with no hits: it marks the chunk as done.
+                if hit_tx.send(hits).is_err() {
+                    break;
+                }
+                if relaxed.load(Ordering::Relaxed) {
+                    thread::sleep(BACKGROUND_WORKER_REST);
+                }
+            }
+        });
+    }
+
     spawn(async move {
-        for batch in candidates.chunks(SEARCH_BATCH_SIZE) {
+        let mut cursor = 0usize;
+        let mut in_flight = 0usize;
+        let mut pending: Vec<usize> = Vec::new();
+        let mut last_publish = Instant::now();
+        loop {
             if progress.peek().generation != generation
                 || state.search_query.peek().trim().to_lowercase() != query
             {
                 return;
             }
 
-            let matches = {
-                let store = state.store.read();
-                batch
-                    .iter()
-                    .filter_map(|candidate| {
-                        let index = if candidate.uid == 0 {
-                            candidate.index
-                        } else {
-                            store.mails.iter().position(|mail| {
-                                mail.account == candidate.account
-                                    && mail.folder == candidate.folder
-                                    && mail.uid == candidate.uid
-                            })?
-                        };
-                        let mail = store.mails.get(index)?;
-                        (!mail.removed && mail_matches_search_query(mail, &query)).then_some(index)
-                    })
-                    .collect::<Vec<_>>()
-            };
+            while let Ok(hits) = hit_rx.try_recv() {
+                in_flight = in_flight.saturating_sub(1);
+                pending.extend(hits);
+            }
 
-            if !matches.is_empty() {
-                if state.search_query.peek().trim().to_lowercase() != query {
+            while in_flight < MAX_IN_FLIGHT && cursor < candidates.len() {
+                let end = (cursor + CHUNK_SIZE).min(candidates.len());
+                let _span = crate::profile::span("search build_chunk");
+                let docs = build_chunk(&state.store.read(), &candidates[cursor..end]);
+                cursor = end;
+                if docs.is_empty() {
+                    continue;
+                }
+                if doc_tx.send(docs).is_err() {
                     return;
                 }
+                in_flight += 1;
+            }
+
+            let finished = cursor >= candidates.len() && in_flight == 0;
+            let first_page_full = progress.peek().results.len() >= EMAILS_PER_PAGE;
+            relaxed.store(first_page_full, Ordering::Relaxed);
+
+            // Until the first page is full every match is shown at once; after that matches
+            // are handed over in batches so the list isn't re-rendered for every chunk.
+            if finished
+                || (!pending.is_empty()
+                && (!first_page_full || last_publish.elapsed() >= PUBLISH_EVERY))
+            {
                 let mut progress = progress.write();
                 if progress.generation != generation {
                     return;
                 }
-                progress.append_matches(matches);
+                progress.append_matches(std::mem::take(&mut pending));
+                last_publish = Instant::now();
+                if finished {
+                    progress.done = true;
+                    return;
+                }
             }
 
-            futures_timer::Delay::new(Duration::from_millis(16)).await;
-        }
-
-        let mut progress = progress.write();
-        if progress.generation == generation {
-            progress.done = true;
+            futures_timer::Delay::new(if first_page_full {
+                BACKGROUND_POLL
+            } else {
+                FIRST_PAGE_POLL
+            })
+                .await;
         }
     });
 }
@@ -144,64 +256,65 @@ fn first_email_address(email_list: &str) -> &str {
     email_list.split(',').next().unwrap_or_default().trim()
 }
 
-fn message_window(indices: &[usize], start: usize) -> &[usize] {
-    let start = start.min(indices.len());
+fn page_count(total: usize) -> usize {
+    total.div_ceil(EMAILS_PER_PAGE).max(1)
+}
+
+fn clamped_page(total: usize, page: usize) -> usize {
+    page.min(page_count(total) - 1)
+}
+
+fn page_rows(indices: &[usize], page: usize) -> &[usize] {
+    let start = (page * EMAILS_PER_PAGE).min(indices.len());
     let end = start.saturating_add(EMAILS_PER_PAGE).min(indices.len());
     &indices[start..end]
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct MessageRowData {
-    index: usize,
+/// "Page 2 of 7", or "Page 2 of 7+" while a search may still find more results.
+fn page_label(page: usize, total: usize, searching: bool) -> String {
+    format!(
+        "Page {} of {}{}",
+        page + 1,
+        page_count(total),
+        if searching { "+" } else { "" }
+    )
 }
 
-impl MessageRowData {
-    fn key(&self) -> String {
-        self.index.to_string()
+/// Three dots that light up in turn. Built from plain rects so it needs nothing beyond
+/// core Freya. Its timer stops when the component is dropped.
+struct Spinner;
+
+impl PartialEq for Spinner {
+    fn eq(&self, _: &Self) -> bool {
+        true
     }
 }
 
-fn message_window_data(indices: &[usize], start: usize) -> Vec<MessageRowData> {
-    message_window(indices, start)
-        .iter()
-        .map(|&index| MessageRowData { index })
-        .collect()
-}
-
-/// First visible row (index into the whole list) for a scroll position, which is negative
-/// when scrolled down.
-fn top_visible_row(position: i32) -> usize {
-    (-position).max(0) as usize / MESSAGE_ROW_HEIGHT as usize
-}
-
-/// Where the loaded window should move to, if it should move, given the first visible
-/// row of the whole list. The window is placed around the viewport, so this works for
-/// small scrolls and for large jumps alike.
-fn target_window_start(available: usize, start: usize, top_row: usize) -> Option<usize> {
-    let last_start = available.saturating_sub(EMAILS_PER_PAGE);
-    let has_newer = start > 0;
-    let has_older = start < last_start;
-    let near_top = has_newer && top_row <= start + NEWER_TRIGGER_TOP_ROW;
-    let near_bottom =
-        has_older && top_row + OLDER_TRIGGER_TOP_ROWS_FROM_END >= start + EMAILS_PER_PAGE;
-    if !(near_top || near_bottom) {
-        return None;
+impl Component for Spinner {
+    fn render(&self) -> impl IntoElement {
+        let mut tick = use_state(|| 0usize);
+        let _alive = use_hook(move || {
+            let token = Rc::new(());
+            let weak = Rc::downgrade(&token);
+            spawn(async move {
+                loop {
+                    futures_timer::Delay::new(Duration::from_millis(180)).await;
+                    if weak.upgrade().is_none() {
+                        break;
+                    }
+                    let next = tick.peek().wrapping_add(1);
+                    tick.set(next);
+                }
+            });
+            token
+        });
+        let active = *tick.read() % 3;
+        let mut row = rect().horizontal().cross_align(Alignment::Center).spacing(4.);
+        for i in 0..3 {
+            row = row.child(dot(6., if i == active { DARK.accent } else { DARK.muted }));
+        }
+        row
     }
-    let target = top_row.saturating_sub(WINDOW_ANCHOR_ROW).min(last_start);
-    (target != start).then_some(target)
-}
-
-/// The current window, shared with the scroll watcher task through an `Rc`. Written on
-/// every render; the task only ever reads it, so it never acts on a stale window.
-#[derive(Clone, Copy, Default)]
-struct LiveWindow {
-    start: usize,
-    available: usize,
-    generation: u64,
-}
-
-fn clamped_message_window_start(available: usize, start: usize) -> usize {
-    start.min(available.saturating_sub(EMAILS_PER_PAGE))
 }
 
 impl PartialEq for MessageList {
@@ -212,6 +325,7 @@ impl PartialEq for MessageList {
 
 impl Component for MessageList {
     fn render(&self) -> impl IntoElement {
+        let _span = crate::profile::span("MessageList render");
         let mut state = self.state;
         let unread_only = *state.unread_only.read();
         let starred_only = *state.starred_only.read();
@@ -231,38 +345,41 @@ impl Component for MessageList {
         let search_a11y_id = use_a11y();
         let search_focus = use_focus(search_a11y_id);
         {
-            let mut fs = state.focus_state.write();
-            fs.search_input_focused = search_focus.read().is_focused();
+            // Only write on change: this state is read below, so an unconditional write
+            // would re-render this list again and again.
+            let focused = search_focus.read().is_focused();
+            if state.focus_state.peek().search_input_focused != focused {
+                let mut focus_state = state.focus_state;
+                focus_state.write().search_input_focused = focused;
+            }
         }
 
-        // Search the full current view independently of the 30-row list window.
+        // Search the full current view, a slice at a time, independently of the page shown.
         let query_text = search_query.peek().clone();
         let query = query_text.trim().to_lowercase();
-        let all_visible = state.visible();
         let mut search_progress = use_state(SearchProgress::default);
-        let mut message_window_start = use_state(|| 0usize);
-        let mut list_generation = use_state(|| 0u64);
-        let mut scroll_controller = use_scroll_controller(ScrollConfig::default);
-        let live_window = use_state(|| Rc::new(Cell::new(LiveWindow::default())))
-            .read()
-            .clone();
-        let previous_progress = search_progress.read().clone();
-        if previous_progress.query != query || previous_progress.scope != scope {
+        let mut page = use_state(|| 0usize);
+        // Read only what is needed: cloning the results here on every render got slow with
+        // tens of thousands of matches.
+        let (previous_query, previous_scope, previous_generation) = {
+            let previous = search_progress.read();
+            (previous.query.clone(), previous.scope, previous.generation)
+        };
+        let view_changed = previous_query != query || previous_scope != scope;
+        if view_changed {
             state.clear_bulk_selection();
-            let generation = previous_progress.generation.wrapping_add(1);
-            let progress = SearchProgress {
+            let generation = previous_generation.wrapping_add(1);
+            search_progress.set(SearchProgress {
                 query: query.clone(),
                 scope,
                 generation,
                 results: Vec::new(),
                 done: query.is_empty(),
-            };
-            search_progress.set(progress);
-            message_window_start.set(0);
-            scroll_controller.scroll_to_y(0);
-            let next_generation = list_generation.peek().wrapping_add(1);
-            list_generation.set(next_generation);
+            });
+            page.set(0);
             if !query.is_empty() {
+                // The only full pass over the view: it fixes the order the search walks.
+                let all_visible = state.visible();
                 start_progressive_search(
                     state,
                     search_progress.clone(),
@@ -272,56 +389,40 @@ impl Component for MessageList {
                 );
             }
         }
-        let progress = search_progress.read().clone();
-        let visible = if query.is_empty() {
-            all_visible
-        } else {
-            progress.results.clone()
-        };
-        let stored_window_start = *message_window_start.read();
-        let window_start = clamped_message_window_start(visible.len(), stored_window_start);
-        if window_start != stored_window_start {
-            // The list got shorter (e.g. a message was archived): keep the scroll position.
-            message_window_start.set(window_start);
-        }
-
-        live_window.set(LiveWindow {
-            start: window_start,
-            available: visible.len(),
-            generation: *list_generation.read(),
-        });
-
-        // Watches the scroll position and moves the loaded window before the user can reach
-        // either end of it. The list always spans every message, so moving the window never
-        // changes the scroll position or the layout; it only decides which rows are real
-        // and which are blank placeholders. Runs once and stops when the list is dropped.
-        let _scroll_watcher = use_state({
-            let live = Rc::downgrade(&live_window);
-            let mut window_start_state = message_window_start.clone();
-            let list_generation_state = list_generation.clone();
-            let scroll_controller = scroll_controller;
-            move || {
-                spawn(async move {
-                    loop {
-                        futures_timer::Delay::new(Duration::from_millis(16)).await;
-                        let Some(live) = live.upgrade() else { break };
-                        let live = live.get();
-                        // Wait for the render that follows a move before acting again.
-                        if *window_start_state.peek() != live.start
-                            || *list_generation_state.peek() != live.generation
-                        {
-                            continue;
-                        }
-                        let top_row = top_visible_row(scroll_controller.position().y as i32);
-                        if let Some(target) =
-                            target_window_start(live.available, live.start, top_row)
-                        {
-                            window_start_state.set(target);
-                        }
-                    }
-                });
+        let stored_page = if view_changed { 0 } else { *page.read() };
+        // Without a search, only the rows of the shown page are ever gathered (O(n), no full
+        // sort). With a search, the rows come from the matches found so far.
+        let (searching, total, rows_on_page, current_page) = if query.is_empty() {
+            let (total, rows) = state.visible_page_of(stored_page, EMAILS_PER_PAGE);
+            let current_page = clamped_page(total, stored_page);
+            if current_page != stored_page {
+                let (_, rows) = state.visible_page_of(current_page, EMAILS_PER_PAGE);
+                (false, total, rows, current_page)
+            } else {
+                (false, total, rows, current_page)
             }
-        });
+        } else {
+            let progress = search_progress.read();
+            let total = progress.results.len();
+            let current_page = clamped_page(total, stored_page);
+            (
+                !progress.done,
+                total,
+                page_rows(&progress.results, current_page).to_vec(),
+                current_page,
+            )
+        };
+        if current_page != stored_page {
+            // The list got shorter (e.g. a message was archived).
+            page.set(current_page);
+        }
+        {
+            // Keyboard navigation works on the page that is showing.
+            let mut visible_page = state.visible_page;
+            if *visible_page.peek() != rows_on_page {
+                visible_page.set(rows_on_page.clone());
+            }
+        }
 
         // Search bar
         let search_bar = rect()
@@ -378,27 +479,28 @@ impl Component for MessageList {
         } else {
             FOLDERS.get(fol).copied().unwrap_or("Inbox").to_string()
         };
-        let shown = visible.len();
+        let shown = total;
+        // Selection is per page: "Select all" covers only the rows on this page.
         let selected_indices = {
             let selected = state.bulk_selected.read();
-            visible
+            rows_on_page
                 .iter()
                 .copied()
                 .filter(|index| selected.contains(index))
                 .collect::<Vec<_>>()
         };
-        let all_selected = !visible.is_empty() && selected_indices.len() == visible.len();
+        let all_selected = !rows_on_page.is_empty() && selected_indices.len() == rows_on_page.len();
 
         let mut s_bulk_select = state;
-        let visible_for_selection = visible.clone();
+        let page_for_selection = rows_on_page.clone();
         let select_all_on_press: EventHandler<Event<PressEventData>> = (move |_| {
-            s_bulk_select.set_bulk_selection(&visible_for_selection, true);
+            s_bulk_select.set_bulk_selection(&page_for_selection, true);
         })
             .into();
         let mut s_bulk_deselect = state;
-        let visible_for_deselection = visible.clone();
+        let page_for_deselection = rows_on_page.clone();
         let deselect_all_on_press: EventHandler<Event<PressEventData>> = (move |_| {
-            s_bulk_deselect.set_bulk_selection(&visible_for_deselection, false);
+            s_bulk_deselect.set_bulk_selection(&page_for_deselection, false);
         })
             .into();
         let selection_toolbar = rect()
@@ -527,12 +629,17 @@ impl Component for MessageList {
                     .font_weight(FontWeight::BOLD),
             )
             .child(rect().width(Size::flex(1.)))
+            .maybe_child(searching.then(|| Spinner))
             .child(
                 label()
-                    .text(if !query.is_empty() && !progress.done {
-                        format!("{shown} found · searching…")
+                    .text(if !query.is_empty() {
+                        if searching {
+                            format!("{shown} found · searching…")
+                        } else {
+                            format!("{shown} found")
+                        }
                     } else {
-                        format!("{shown} shown")
+                        format!("{shown} messages")
                     })
                     .color(DARK.muted)
                     .font_size(12.),
@@ -565,14 +672,18 @@ impl Component for MessageList {
             .child(selection_toolbar)
             .maybe_child(bulk_actions);
 
-        let body = if visible.is_empty() {
+        let body = if total == 0 {
             if query_text.trim().is_empty() {
                 rect()
                     .padding(24.)
                     .child(label().text("No messages").color(DARK.muted))
-            } else if !progress.done {
+            } else if searching {
                 rect()
                     .padding(24.)
+                    .horizontal()
+                    .cross_align(Alignment::Center)
+                    .spacing(10.)
+                    .child(Spinner)
                     .child(label().text("Searching…").color(DARK.muted))
             } else {
                 rect()
@@ -580,42 +691,85 @@ impl Component for MessageList {
                     .child(label().text("No matching messages").color(DARK.muted))
             }
         } else {
-            let total = visible.len();
-            let window = (window_start, message_window_data(&visible, window_start));
-            rect().width(Size::fill()).height(Size::flex(1.)).child(
-                VirtualScrollView::new_with_data_controlled(
-                    window,
-                    move |item, window: &(usize, Vec<MessageRowData>)| {
-                        let (start, rows) = window;
-                        match item.index.checked_sub(*start).and_then(|row| rows.get(row)) {
-                            Some(row) => rect()
-                                .key(row.key())
-                                .width(Size::fill())
-                                .height(Size::px(MESSAGE_ROW_HEIGHT))
-                                .padding((1., 0., 1., 0.))
-                                .child(MessageRow {
-                                    state,
-                                    i: row.index,
-                                })
-                                .into(),
-                            // Not loaded: keeps the layout identical without building a row.
-                            None => rect()
-                                .key(usize::MAX - item.index)
-                                .width(Size::fill())
-                                .height(Size::px(MESSAGE_ROW_HEIGHT))
-                                .into(),
-                        }
-                    },
-                    scroll_controller,
+            let mut list = rect().width(Size::fill()).vertical();
+            for &index in &rows_on_page {
+                list = list.child(
+                    rect()
+                        .key(index)
+                        .width(Size::fill())
+                        .height(Size::px(MESSAGE_ROW_HEIGHT))
+                        .padding((1., 0., 1., 0.))
+                        .child(MessageRow { state, i: index }),
+                );
+            }
+
+            // Pagination controls. Changing page drops the selection so bulk actions can
+            // never touch rows that are no longer on screen.
+            let total_pages = page_count(total);
+            let has_prev = current_page > 0;
+            let has_next = current_page + 1 < total_pages;
+            let prev_on_press: EventHandler<Event<PressEventData>> = (move |_| {
+                let mut s = state;
+                let mut p = page;
+                s.clear_bulk_selection();
+                p.set(current_page.saturating_sub(1));
+            })
+                .into();
+            let next_on_press: EventHandler<Event<PressEventData>> = (move |_| {
+                let mut s = state;
+                let mut p = page;
+                s.clear_bulk_selection();
+                p.set(current_page + 1);
+            })
+                .into();
+            let pager = rect()
+                .width(Size::fill())
+                .horizontal()
+                .content(Content::Flex)
+                .main_align(Alignment::Center)
+                .cross_align(Alignment::Center)
+                .spacing(10.)
+                .padding((8., 4., 6., 4.))
+                .child(if has_prev {
+                    rect().child(Chip {
+                        text: "‹ Prev".to_string(),
+                        active: false,
+                        on_press: prev_on_press,
+                    })
+                } else {
+                    rect().child(label().text("‹ Prev").color(DARK.muted))
+                })
+                .child(
+                    label()
+                        .text(page_label(current_page, total, searching))
+                        .color(DARK.text)
+                        .font_size(12.),
                 )
-                    // Only reset the view when the list itself changes (search, filters).
-                    // Moving the loaded window keeps the same view and scroll state.
-                    .key(*list_generation.read())
-                    .width(Size::fill())
-                    .height(Size::fill())
-                    .item_size(MESSAGE_ROW_HEIGHT)
-                    .length(total),
-            )
+                .child(if has_next {
+                    rect().child(Chip {
+                        text: "Next ›".to_string(),
+                        active: false,
+                        on_press: next_on_press,
+                    })
+                } else {
+                    rect().child(label().text("Next ›").color(DARK.muted))
+                });
+
+            rect()
+                .width(Size::fill())
+                .height(Size::flex(1.))
+                .vertical()
+                .content(Content::Flex)
+                .child(
+                    // Keyed by page so each page opens scrolled to the top.
+                    ScrollView::new()
+                        .key(current_page)
+                        .width(Size::fill())
+                        .height(Size::flex(1.))
+                        .child(list),
+                )
+                .child(divider())
+                .child(pager)
         };
 
         let fs = *state.focus_state.read();
@@ -626,6 +780,8 @@ impl Component for MessageList {
             .height(Size::fill())
             .background(crate::grain::surface())
             .padding(2.)
+            .vertical()
+            .content(Content::Flex)
             .border(
                 freya::prelude::Border::new()
                     .width(if has_focus { 2. } else { 0. })
@@ -643,13 +799,16 @@ struct MessageRow {
 }
 
 impl PartialEq for MessageRow {
-    fn eq(&self, _: &Self) -> bool {
-        false
+    // The row reads the store and selection state itself and re-renders when they change,
+    // so a parent re-render only needs to rebuild it when it shows a different mail.
+    fn eq(&self, other: &Self) -> bool {
+        self.i == other.i && self.state == other.state
     }
 }
 
 impl Component for MessageRow {
     fn render(&self) -> impl IntoElement {
+        let _span = crate::profile::span("MessageRow render");
         let mut hovering = use_state(|| false);
         let mut avatar_hovering = use_state(|| false);
         let state = self.state;
@@ -1142,68 +1301,39 @@ fn bulk_read_action(unread_states: impl IntoIterator<Item = bool>) -> (&'static 
 #[cfg(test)]
 mod tests {
     use super::{
-        SearchProgress, bulk_read_action, clamped_message_window_start, first_email_address,
-        message_window, target_window_start, top_visible_row,
+        EMAILS_PER_PAGE, SearchProgress, bulk_read_action, clamped_page, first_email_address,
+        page_count, page_label, page_rows,
     };
 
     #[test]
-    fn the_loaded_window_holds_fifty_messages() {
-        let messages = (0..225).collect::<Vec<_>>();
-        assert_eq!(message_window(&messages, 0), (0..50).collect::<Vec<_>>());
-        assert_eq!(
-            message_window(&messages, 100),
-            (100..150).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            message_window(&messages, 175),
-            (175..225).collect::<Vec<_>>()
-        );
-        assert_eq!(clamped_message_window_start(75, 100), 25);
+    fn a_page_holds_twenty_five_messages() {
+        assert_eq!(EMAILS_PER_PAGE, 25);
+        let messages = (0..60).collect::<Vec<_>>();
+        assert_eq!(page_rows(&messages, 0), (0..25).collect::<Vec<_>>());
+        assert_eq!(page_rows(&messages, 1), (25..50).collect::<Vec<_>>());
+        assert_eq!(page_rows(&messages, 2), (50..60).collect::<Vec<_>>());
+        assert!(page_rows(&messages, 3).is_empty());
     }
 
     #[test]
-    fn top_row_comes_from_the_scroll_position() {
-        assert_eq!(top_visible_row(0), 0);
-        assert_eq!(top_visible_row(-89), 0);
-        assert_eq!(top_visible_row(-90), 1);
-        assert_eq!(top_visible_row(-3060), 34);
-        assert_eq!(top_visible_row(40), 0);
+    fn page_counts_round_up_and_never_drop_below_one() {
+        assert_eq!(page_count(0), 1);
+        assert_eq!(page_count(25), 1);
+        assert_eq!(page_count(26), 2);
+        assert_eq!(page_count(50_000), 2000);
     }
 
     #[test]
-    fn the_window_moves_down_before_the_viewport_reaches_its_end() {
-        // Window 0..50: nothing happens until the first visible row reaches 34.
-        assert_eq!(target_window_start(225, 0, 0), None);
-        assert_eq!(target_window_start(225, 0, 33), None);
-        assert_eq!(target_window_start(225, 0, 34), Some(14));
-        // Last window: nothing older to load.
-        assert_eq!(target_window_start(225, 175, 200), None);
-        assert_eq!(target_window_start(225, 175, 224), None);
+    fn the_page_is_clamped_when_the_list_shrinks() {
+        assert_eq!(clamped_page(60, 2), 2);
+        assert_eq!(clamped_page(50, 2), 1);
+        assert_eq!(clamped_page(0, 5), 0);
     }
 
     #[test]
-    fn the_window_moves_up_before_the_viewport_reaches_its_top() {
-        assert_eq!(target_window_start(225, 100, 107), None);
-        assert_eq!(target_window_start(225, 100, 106), Some(86));
-        // First window: nothing newer to load.
-        assert_eq!(target_window_start(225, 0, 3), None);
-        // Close to the top of the list the window snaps to the start.
-        assert_eq!(target_window_start(225, 14, 20), Some(0));
-    }
-
-    #[test]
-    fn large_jumps_move_the_window_in_one_step() {
-        assert_eq!(target_window_start(1000, 0, 700), Some(680));
-        assert_eq!(target_window_start(1000, 680, 5), Some(0));
-        assert_eq!(target_window_start(1000, 0, 990), Some(950));
-    }
-
-    #[test]
-    fn a_move_leaves_a_gap_before_either_trigger() {
-        for (available, start, top) in [(225, 0, 34), (225, 100, 134), (225, 100, 106)] {
-            let target = target_window_start(available, start, top).unwrap();
-            assert_eq!(target_window_start(available, target, top), None);
-        }
+    fn page_label_marks_unfinished_searches() {
+        assert_eq!(page_label(0, 60, false), "Page 1 of 3");
+        assert_eq!(page_label(1, 60, true), "Page 2 of 3+");
     }
 
     #[test]
