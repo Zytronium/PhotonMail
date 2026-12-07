@@ -122,6 +122,7 @@ impl Component for Sidebar {
                 gear_on_press: gear_on_press.clone(),
                 state,
                 account_confirmation: account_confirmation.clone(),
+                is_dragging: dragged_account.read().is_some(),
                 on_drag_start,
                 on_drag_over,
                 on_press: (move |_| s_toggle.toggle_expanded(i)).into(),
@@ -394,6 +395,7 @@ struct GroupHeader {
     gear_on_press: EventHandler<Event<PressEventData>>,
     state: AppState,
     account_confirmation: State<Option<PendingAccountAction>>,
+    is_dragging: bool,
     on_drag_start: EventHandler<()>,
     on_drag_over: EventHandler<()>,
     on_press: EventHandler<Event<PressEventData>>,
@@ -408,6 +410,7 @@ impl PartialEq for GroupHeader {
 impl Component for GroupHeader {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
+        let row_area = use_state(|| None::<(f64, f64, f64, f64)>);
         let name = self.name.clone();
         let email = self.email.clone();
         let color = self.color;
@@ -421,8 +424,14 @@ impl Component for GroupHeader {
         let gear_on_press = self.gear_on_press.clone();
         let state = self.state;
         let account_confirmation = self.account_confirmation.clone();
+        let is_dragging = self.is_dragging;
         let on_drag_start = self.on_drag_start.clone();
         let on_drag_over = self.on_drag_over.clone();
+        let mut row_area_sized = row_area.clone();
+        let row_area_down = row_area.clone();
+        let row_area_move = row_area.clone();
+        let on_drag_start_global = on_drag_start.clone();
+        let on_drag_move = on_drag_over.clone();
         let on_press = self.on_press.clone();
         let mut r = rect()
             .width(Size::fill())
@@ -437,8 +446,41 @@ impl Component for GroupHeader {
                 hovering.set(true);
                 on_drag_over.call(());
             })
+            .on_sized(move |event: Event<SizedEventData>| {
+                let area = event.area;
+                row_area_sized.set(Some((
+                    f64::from(area.origin.x),
+                    f64::from(area.origin.y),
+                    f64::from(area.size.width),
+                    f64::from(area.size.height),
+                )));
+            })
+            .on_global_pointer_down(move |event: Event<PointerEventData>| {
+                if !event.is_primary() {
+                    return;
+                }
+                let location = event.global_location();
+                if row_area_down().is_some_and(|(x, y, width, height)| {
+                    location.x >= x
+                        && location.x < x + width
+                        && location.y >= y
+                        && location.y < y + height
+                }) {
+                    on_drag_start_global.call(());
+                }
+            })
+            .on_global_pointer_move(move |event: Event<PointerEventData>| {
+                let location = event.global_location();
+                if row_area_move().is_some_and(|(x, y, width, height)| {
+                    location.x >= x
+                        && location.x < x + width
+                        && location.y >= y
+                        && location.y < y + height
+                }) {
+                    on_drag_move.call(());
+                }
+            })
             .on_pointer_leave(move |_| hovering.set(false))
-            .on_pointer_down(move |_| on_drag_start.call(()))
             .on_secondary_down(move |_| {
                 ContextMenu::open_from_down(account_context_menu(
                     state,
@@ -477,7 +519,7 @@ impl Component for GroupHeader {
                 on_press: gear_on_press,
             });
         }
-        if hovering() {
+        if hovering() && !is_dragging {
             r = r.child(
                 rect()
                     .layer(Layer::Overlay)
