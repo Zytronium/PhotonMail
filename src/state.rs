@@ -95,6 +95,7 @@ pub struct AppState {
     unread_filter_selection: State<Option<(usize, usize, u32)>>,
     pub starred_only: State<bool>,
     pub selected_custom_label: State<Option<u64>>,
+    pub signature_settings_target: State<Option<String>>,
     pub sidebar_width: State<f32>,
     pub message_list_width: State<f32>,
     pub focus_state: State<FocusState>,    // keyboard focus state
@@ -256,6 +257,7 @@ pub fn use_app_state() -> AppState {
         unread_filter_selection: use_state(|| None),
         starred_only: use_state(|| false),
         selected_custom_label: use_state(|| None),
+        signature_settings_target: use_state(|| None),
         sidebar_width: use_state(|| 260.),
         message_list_width: use_state(|| 380.),
         focus_state: use_state(|| FocusState::default()),
@@ -375,6 +377,7 @@ fn start_event_pump(app: AppState, cache_writer: Option<CacheWriter>) {
                 crate::mail::Event::Headers { .. }
                     | crate::mail::Event::FolderSynced { .. }
                     | crate::mail::Event::Flags { .. }
+                    | crate::mail::Event::MarkedRead { .. }
                     | crate::mail::Event::Removed { .. }
                     | crate::mail::Event::Reset { .. }
                     | crate::mail::Event::Restore { .. }
@@ -1726,6 +1729,19 @@ impl AppState {
         self.engine
             .peek()
             .send(crate::mail::Command::RemoveAccount { index });
+    }
+
+    pub fn mark_account_read(&mut self, account: usize) {
+        if self.store.read().demo {
+            for mail in &mut self.store.write().mails {
+                if mail.account == account {
+                    mail.unread = false;
+                }
+            }
+            self.request_cache_save();
+        } else {
+            self.send(account, WorkerCmd::MarkAllRead);
+        }
     }
 }
 

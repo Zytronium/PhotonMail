@@ -148,6 +148,12 @@ pub enum Event {
         folder: usize,
         updates: Vec<(u32, bool, bool)>,
     },
+    /// Messages successfully marked read by an account-wide request.
+    MarkedRead {
+        account: usize,
+        folder: usize,
+        uids: Vec<u32>,
+    },
     /// Messages that no longer exist on the server.
     Removed {
         account: usize,
@@ -226,6 +232,8 @@ pub enum WorkerCmd {
         uid: u32,
         seen: bool,
     },
+    /// Mark every unread message in every mapped mailbox as read.
+    MarkAllRead,
     SetFlagged {
         folder: usize,
         uid: u32,

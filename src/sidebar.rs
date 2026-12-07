@@ -32,6 +32,7 @@ impl Component for Sidebar {
             .any(|(index, _)| state.is_expanded(index));
         let labels_expanded = *state.sidebar_labels_expanded.read();
         let dragged_account = use_state(|| None::<String>);
+        let account_confirmation = use_state(|| None::<PendingAccountAction>);
 
         let mut rows: Vec<Rect> = Vec::new();
 
@@ -112,11 +113,15 @@ impl Component for Sidebar {
                 name: a.name.clone(),
                 email: a.addr.clone(),
                 color: a.color,
+                account_index: i,
+                account_id: a.id.clone(),
                 open,
                 active: view == View::Settings(i),
                 count: state.inbox_unread(Some(i)),
                 show_gear: true,
                 gear_on_press: gear_on_press.clone(),
+                state,
+                account_confirmation: account_confirmation.clone(),
                 on_drag_start,
                 on_drag_over,
                 on_press: (move |_| s_toggle.toggle_expanded(i)).into(),
@@ -221,7 +226,7 @@ impl Component for Sidebar {
             .child(dot(8., status))
             .child(label().text(footer_text).color(DARK.muted).font_size(12.));
 
-        let settings_state = state;
+        let mut settings_state = state;
         let settings_button = rect()
             .width(Size::fill())
             .padding((8., 10., 8., 10.))
@@ -230,13 +235,20 @@ impl Component for Sidebar {
             .cross_align(Alignment::Center)
             .spacing(8.)
             .cursor(freya::winit::window::CursorIcon::Pointer)
-            .on_press(move |_| settings_state.set_view(View::Preferences))
+            .on_press(move |_| {
+                settings_state.signature_settings_target.set(None);
+                settings_state.set_view(View::Preferences);
+            })
             .child(icon(SETTINGS, 16., DARK.muted))
             .child(label().text("Settings").color(DARK.text).font_size(13.));
 
         let fs = *state.focus_state.read();
         let has_focus = fs.keyboard_active && fs.area == crate::keyboard::FocusArea::Sidebar;
         let mut clear_drag = dragged_account.clone();
+
+        let confirmation_dialog = account_confirmation.read().clone().map(|pending| {
+            account_confirmation_dialog(state, pending, account_confirmation.clone())
+        });
 
         rect()
             .width(Size::px(*state.sidebar_width.read()))
@@ -267,6 +279,7 @@ impl Component for Sidebar {
             .child(footer)
             .child(settings_button)
             .on_global_pointer_up(move |_| clear_drag.set(None))
+            .maybe_child(confirmation_dialog)
     }
 }
 
@@ -372,11 +385,15 @@ struct GroupHeader {
     name: String,
     email: String,
     color: Rgb,
+    account_index: usize,
+    account_id: String,
     open: bool,
     active: bool,
     count: usize,
     show_gear: bool,
     gear_on_press: EventHandler<Event<PressEventData>>,
+    state: AppState,
+    account_confirmation: State<Option<PendingAccountAction>>,
     on_drag_start: EventHandler<()>,
     on_drag_over: EventHandler<()>,
     on_press: EventHandler<Event<PressEventData>>,
@@ -394,11 +411,16 @@ impl Component for GroupHeader {
         let name = self.name.clone();
         let email = self.email.clone();
         let color = self.color;
+        let account_index = self.account_index;
+        let account_id = self.account_id.clone();
+        let account_name = self.name.clone();
         let open = self.open;
         let active = self.active;
         let count = self.count;
         let show_gear = self.show_gear;
         let gear_on_press = self.gear_on_press.clone();
+        let state = self.state;
+        let account_confirmation = self.account_confirmation.clone();
         let on_drag_start = self.on_drag_start.clone();
         let on_drag_over = self.on_drag_over.clone();
         let on_press = self.on_press.clone();
@@ -417,6 +439,15 @@ impl Component for GroupHeader {
             })
             .on_pointer_leave(move |_| hovering.set(false))
             .on_pointer_down(move |_| on_drag_start.call(()))
+            .on_secondary_down(move |_| {
+                ContextMenu::open_from_down(account_context_menu(
+                    state,
+                    account_index,
+                    account_name.clone(),
+                    account_id.clone(),
+                    account_confirmation.clone(),
+                ));
+            })
             .on_press(on_press)
             .child(icon(
                 if open { CHEVRON_DOWN } else { CHEVRON_RIGHT },
@@ -467,6 +498,196 @@ impl Component for GroupHeader {
         }
         r
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum AccountAction {
+    MarkRead,
+    Remove,
+}
+
+#[derive(Clone, PartialEq)]
+struct PendingAccountAction {
+    account: usize,
+    name: String,
+    action: AccountAction,
+}
+
+fn pointer_menu_button(button: MenuButton) -> impl IntoElement {
+    rect()
+        .cursor(freya::winit::window::CursorIcon::Pointer)
+        .width(Size::fill_minimum())
+        .content(Content::fit())
+        .child(button)
+}
+
+fn account_context_menu(
+    state: AppState,
+    account: usize,
+    name: String,
+    account_id: String,
+    confirmation: State<Option<PendingAccountAction>>,
+) -> Menu {
+    let item_theme = MenuItemThemePartial::new()
+        .background(DARK.panel)
+        .hover_background(DARK.hover)
+        .select_background(DARK.selected)
+        .border_fill(DARK.panel)
+        .focus_border_fill(DARK.accent)
+        .corner_radius(6.)
+        .color(DARK.text)
+        .select_color(DARK.text);
+    let mut mark_read_confirmation = confirmation.clone();
+    let mark_read_name = name.clone();
+    let mut remove_confirmation = confirmation.clone();
+    let remove_name = name.clone();
+    let mut signature_state = state;
+    let edit_signature_id = account_id.clone();
+    let edit_account_state = state;
+
+    Menu::new()
+        .theme(
+            MenuContainerThemePartial::new()
+                .background(DARK.panel)
+                .padding((4., 4.))
+                .shadow(DARK.divider)
+                .border_fill(DARK.divider)
+                .corner_radius(8.),
+        )
+        .child(pointer_menu_button(
+            MenuButton::new()
+                .theme(item_theme.clone())
+                .on_press(move |_| {
+                    mark_read_confirmation.set(Some(PendingAccountAction {
+                        account,
+                        name: mark_read_name.clone(),
+                        action: AccountAction::MarkRead,
+                    }));
+                })
+                .child("Mark all as read"),
+        ))
+        .child(pointer_menu_button(
+            MenuButton::new()
+                .theme(item_theme.clone())
+                .on_press(move |_| {
+                    signature_state
+                        .signature_settings_target
+                        .set(Some(edit_signature_id.clone()));
+                    signature_state.set_view(View::Preferences);
+                })
+                .child("Edit signature"),
+        ))
+        .child(pointer_menu_button(
+            MenuButton::new()
+                .theme(item_theme.clone())
+                .on_press(move |_| edit_account_state.set_view(View::EditAccount(account)))
+                .child("Edit account"),
+        ))
+        .child(pointer_menu_button(
+            MenuButton::new()
+                .theme(item_theme)
+                .on_press(move |_| {
+                    remove_confirmation.set(Some(PendingAccountAction {
+                        account,
+                        name: remove_name.clone(),
+                        action: AccountAction::Remove,
+                    }));
+                })
+                .child("Remove account"),
+        ))
+}
+
+fn account_confirmation_dialog(
+    state: AppState,
+    pending: PendingAccountAction,
+    confirmation: State<Option<PendingAccountAction>>,
+) -> impl IntoElement {
+    let message = match pending.action {
+        AccountAction::MarkRead => {
+            "Are you sure you want to mark all emails under this account as read? This cannot be undone."
+                .to_string()
+        }
+        AccountAction::Remove => format!("Are you sure you want to remove {}?", pending.name),
+    };
+    let confirm_label = match pending.action {
+        AccountAction::MarkRead => "Mark all as read",
+        AccountAction::Remove => "Remove account",
+    };
+    let account = pending.account;
+    let action = pending.action;
+    let mut state = state;
+    let mut dismiss_from_background = confirmation.clone();
+    let mut dismiss = confirmation.clone();
+    let mut perform_action = confirmation.clone();
+    let confirm_button_color = if action == AccountAction::Remove {
+        DARK.danger
+    } else {
+        DARK.accent
+    };
+
+    rect()
+        .layer(Layer::Overlay)
+        .position(Position::new_global().top(0.).left(0.))
+        .width(Size::window_percent(100.))
+        .height(Size::window_percent(100.))
+        .background(Color::from_argb(180, 0, 0, 0))
+        .on_press(move |_| dismiss_from_background.set(None))
+        .child(
+            rect()
+                .position(Position::new_global().top(0.).left(0.))
+                .width(Size::window_percent(100.))
+                .height(Size::window_percent(100.))
+                .center()
+                .on_press({
+                    EventHandler::new(move |event: Event<PressEventData>| {
+                        event.stop_propagation();
+                    })
+                })
+                .child(
+                    rect()
+                        .width(Size::px(440.))
+                        .padding(22.)
+                        .spacing(18.)
+                        .corner_radius(12.)
+                        .background(DARK.panel)
+                        .border(Border::new().width(1.).fill(DARK.divider))
+                        .child(label().text(message).font_size(14.).color(DARK.text))
+                        .child(
+                            rect()
+                                .horizontal()
+                                .main_align(Alignment::End)
+                                .spacing(10.)
+                                .child(
+                                    rect()
+                                        .padding((8., 14., 8., 14.))
+                                        .corner_radius(6.)
+                                        .background(DARK.hover)
+                                        .cursor(freya::winit::window::CursorIcon::Pointer)
+                                        .on_press(move |_| dismiss.set(None))
+                                        .child(label().text("Cancel").color(DARK.text)),
+                                )
+                                .child(
+                                    rect()
+                                        .padding((8., 14., 8., 14.))
+                                        .corner_radius(6.)
+                                        .background(confirm_button_color)
+                                        .cursor(freya::winit::window::CursorIcon::Pointer)
+                                        .on_press(move |_| {
+                                            perform_action.set(None);
+                                            match action {
+                                                AccountAction::MarkRead => {
+                                                    state.mark_account_read(account)
+                                                }
+                                                AccountAction::Remove => {
+                                                    state.remove_account(account)
+                                                }
+                                            }
+                                        })
+                                        .child(label().text(confirm_label).color(DARK.text)),
+                                ),
+                        ),
+                ),
+        )
 }
 
 #[derive(Clone)]

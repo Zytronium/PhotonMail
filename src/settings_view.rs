@@ -467,6 +467,7 @@ impl Component for PreferencesView {
         let state = self.state;
         let settings = state.settings.read().clone();
         let accounts = state.store.read().accounts.clone();
+        let signature_target = state.signature_settings_target.read().clone();
         let show_notification_sound_menu = use_state(|| false);
         let show_account_notifications = use_state(|| true);
         let show_email_signatures = use_state(|| true);
@@ -615,8 +616,9 @@ impl Component for PreferencesView {
         }
         rows.push(account_notification_rows);
 
-        let email_signatures_expanded = *show_email_signatures.read();
+        let email_signatures_expanded = signature_target.is_some() || *show_email_signatures.read();
         let mut toggle_email_signatures = show_email_signatures;
+        let mut signature_target_state = state.signature_settings_target.clone();
         let mut email_signature_rows =
             rect()
                 .width(Size::fill())
@@ -626,7 +628,8 @@ impl Component for PreferencesView {
                     "Email signatures",
                     email_signatures_expanded,
                     EventHandler::new(move |_| {
-                        toggle_email_signatures.set(!toggle_email_signatures());
+                        toggle_email_signatures.set(!email_signatures_expanded);
+                        signature_target_state.set(None);
                     }),
                 ));
         if email_signatures_expanded {
@@ -634,7 +637,11 @@ impl Component for PreferencesView {
                 "Per-account signatures",
                 "Included in new messages; replies and existing drafts are unchanged.",
             ));
-            for account in &accounts {
+            let mut signature_accounts = accounts.clone();
+            if let Some(target) = signature_target.as_ref() {
+                signature_accounts.sort_by_key(|account| account.id != *target);
+            }
+            for account in &signature_accounts {
                 email_signature_rows = email_signature_rows.child(
                     rect().key(account.id.clone()).child(SignatureSetting {
                         state,
@@ -673,7 +680,6 @@ impl Component for PreferencesView {
                 &[(0, "Off"), (5, "5 sec"), (10, "10 sec"), (15, "15 sec")],
                 set_undo_send,
             ),
-            email_signature_rows,
         ]);
         rows.extend([
             section_title("General"),
@@ -715,6 +721,11 @@ impl Component for PreferencesView {
                 }),
             ),
         ]);
+        if signature_target.is_some() {
+            rows.insert(0, email_signature_rows);
+        } else {
+            rows.push(email_signature_rows);
+        }
 
         rect()
             .width(Size::fill())

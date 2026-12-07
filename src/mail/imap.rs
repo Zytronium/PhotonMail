@@ -733,6 +733,11 @@ fn uid_set(uids: &[u32]) -> String {
         .join(",")
 }
 
+fn uid_set_batches(uids: &[u32]) -> impl Iterator<Item = (&[u32], String)> + '_ {
+    uids.chunks(HEADER_BATCH_SIZE)
+        .map(|batch| (batch, uid_set(batch)))
+}
+
 fn uid_batches(uids: &[u32]) -> Vec<String> {
     uids.rchunks(HEADER_BATCH_SIZE).map(uid_set).collect()
 }
@@ -1124,6 +1129,43 @@ impl Worker {
                 .await?;
                 if let Some(unread) = self.folders[folder].known.get_mut(&uid) {
                     unread.0 = !seen;
+                }
+                Ok(())
+            }
+            WorkerCmd::MarkAllRead => {
+                for folder in 0..self.paths.len() {
+                    if !self.ensure_selected(folder).await? {
+                        continue;
+                    }
+                    let mut uids: Vec<u32> = {
+                        let session = self.session.as_mut().ok_or_else(not_connected)?;
+                        io("UID SEARCH UNSEEN", session.uid_search("UNSEEN"))
+                            .await?
+                            .into_iter()
+                            .collect()
+                    };
+                    uids.sort_unstable();
+                    for (batch, set) in uid_set_batches(&uids) {
+                        let session = self.session.as_mut().ok_or_else(not_connected)?;
+                        io("UID STORE", async {
+                            session
+                                .uid_store(&set, "+FLAGS.SILENT (\\Seen)")
+                                .await?
+                                .try_collect::<Vec<Fetch>>()
+                                .await
+                        })
+                        .await?;
+                        for uid in batch {
+                            if let Some(flags) = self.folders[folder].known.get_mut(uid) {
+                                flags.0 = false;
+                            }
+                        }
+                        self.emit(Event::MarkedRead {
+                            account: self.index,
+                            folder,
+                            uids: batch.to_vec(),
+                        });
+                    }
                 }
                 Ok(())
             }
@@ -2008,6 +2050,24 @@ mod tests {
             .collect();
         fetched.sort_unstable();
         assert_eq!(fetched, uids);
+    }
+
+    #[test]
+    fn mark_read_batches_cover_large_unread_sets_without_oversized_uid_sets() {
+        let uids: Vec<u32> = (1..=20_000).collect();
+        let mut batched = Vec::new();
+
+        for (batch, set) in uid_set_batches(&uids) {
+            assert!(batch.len() <= HEADER_BATCH_SIZE);
+            let parsed = set
+                .split(',')
+                .map(|uid| uid.parse::<u32>().expect("numeric UID"))
+                .collect::<Vec<_>>();
+            assert_eq!(parsed, batch);
+            batched.extend(parsed);
+        }
+
+        assert_eq!(batched, uids);
     }
 
     #[test]

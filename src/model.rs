@@ -354,6 +354,17 @@ impl Store {
                     }
                 }
             }
+            Event::MarkedRead {
+                account,
+                folder,
+                uids,
+            } => {
+                for uid in uids {
+                    if let Some(&i) = self.index.get(&(account, folder, uid)) {
+                        self.mails[i].unread = false;
+                    }
+                }
+            }
             Event::Removed {
                 account,
                 folder,
@@ -1273,6 +1284,28 @@ mod tests {
 
         assert!(store.mails[0].unread);
         assert!(store.mails[0].starred);
+    }
+
+    #[test]
+    fn marked_read_events_clear_only_unread_state_for_their_account_folder_and_uids() {
+        let mut store = store_with_idle_account();
+        let mut marked = row(5);
+        marked.unread = true;
+        marked.starred = true;
+        let mut other_folder = row(6);
+        other_folder.unread = true;
+        store.upsert(0, 0, marked);
+        store.upsert(0, 1, other_folder);
+
+        store.apply(Event::MarkedRead {
+            account: 0,
+            folder: 0,
+            uids: vec![5],
+        });
+
+        assert!(!store.mails[0].unread);
+        assert!(store.mails[0].starred);
+        assert!(store.mails[1].unread);
     }
 
     #[test]
