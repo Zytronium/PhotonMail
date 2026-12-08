@@ -23,6 +23,7 @@ mod settings_view;
 mod sidebar;
 mod startup;
 mod state;
+mod taskbar_badge;
 mod theme;
 mod titlebar;
 mod widgets;
@@ -60,6 +61,21 @@ const TRAY_ICON: &[u8] = include_bytes!("../assets/icon-256.png");
 static IS_WAYLAND_BACKEND: AtomicBool = AtomicBool::new(false);
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args().any(|arg| arg == "--install-desktop-entry") {
+        match startup::install_linux_desktop_entry() {
+            Ok(true) => println!("Installed Photon Mail's launcher entry for this build."),
+            Ok(false) => {
+                println!("A Photon Mail desktop entry already exists; leaving it unchanged.")
+            }
+            Err(error) => {
+                eprintln!("Could not install Photon Mail's desktop entry: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     let (notification_open_tx, notification_open_rx) = async_channel::unbounded::<Option<String>>();
     let (notification_target_tx, notification_target_rx) = async_channel::unbounded();
     let notification_channels = NotificationChannels {
@@ -112,7 +128,8 @@ fn main() {
                     }
                 },
             ),
-    )
+    );
+    taskbar_badge::clear();
 }
 
 fn window_config() -> WindowConfig {
@@ -123,6 +140,26 @@ fn window_config() -> WindowConfig {
         .with_decorations(false)
         .with_transparency(true)
         .with_background(Color::TRANSPARENT)
+        .with_window_attributes(|attributes, _| {
+            #[cfg(target_os = "linux")]
+            {
+                let attributes =
+                    freya::winit::platform::wayland::WindowAttributesExtWayland::with_name(
+                        attributes,
+                        "photon-mail",
+                        "photon-mail",
+                    );
+                freya::winit::platform::x11::WindowAttributesExtX11::with_name(
+                    attributes,
+                    "photon-mail",
+                    "photon-mail",
+                )
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                attributes
+            }
+        })
         .with_window_handle(|window| {
             IS_WAYLAND_BACKEND.store(is_wayland_window(window), Ordering::Relaxed);
         })
@@ -190,6 +227,13 @@ fn activate_app_windows_with_token(
 
 fn app() -> impl IntoElement {
     let mut state = use_app_state();
+    use_hook(|| {
+        let state = state.clone();
+        let window_id = Platform::window_id();
+        Effect::create_sync(move || {
+            crate::taskbar_badge::set_unread_count(window_id, state.inbox_unread(None));
+        });
+    });
     let (grain_texture_strength, theme_mode, accent_color, background_hue, background_intensity) = {
         let settings = state.settings.read();
         (

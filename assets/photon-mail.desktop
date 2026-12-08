@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Photon Mail
+Comment=Browse and send email at lightspeed
+Exec=PhotonMail %U
+Icon=photon-mail
+Terminal=false
+Categories=Network;Email;
+StartupWMClass=photon-mail

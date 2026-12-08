@@ -18,6 +18,54 @@ pub fn set_enabled(enabled: bool) -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn install_linux_desktop_entry() -> io::Result<bool> {
+    let data_dir = dirs::data_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "data directory unavailable"))?;
+    let desktop_entry_path = data_dir.join("applications").join("photon-mail.desktop");
+    if desktop_entry_path.exists()
+        || std::env::var_os("XDG_DATA_DIRS")
+            .map(|data_dirs| {
+                std::env::split_paths(&data_dirs).any(|directory| {
+                    directory
+                        .join("applications")
+                        .join("photon-mail.desktop")
+                        .exists()
+                })
+            })
+            .unwrap_or_else(|| {
+                ["/usr/local/share", "/usr/share"].iter().any(|directory| {
+                    Path::new(directory)
+                        .join("applications")
+                        .join("photon-mail.desktop")
+                        .exists()
+                })
+            })
+    {
+        return Ok(false);
+    }
+
+    let executable = std::env::current_exe()?;
+    let icon_path = data_dir
+        .join("icons")
+        .join("hicolor")
+        .join("256x256")
+        .join("apps")
+        .join("photon-mail.png");
+    fs::create_dir_all(
+        desktop_entry_path
+            .parent()
+            .expect("desktop entry has a parent"),
+    )?;
+    fs::create_dir_all(icon_path.parent().expect("icon path has a parent"))?;
+    write_if_missing(&icon_path, include_bytes!("../assets/icon.png"))?;
+    write_if_missing(
+        &desktop_entry_path,
+        linux_application_entry(&executable).as_bytes(),
+    )?;
+    Ok(true)
+}
+
 #[cfg(target_os = "macos")]
 pub fn set_enabled(enabled: bool) -> io::Result<()> {
     let path = dirs::home_dir()
@@ -68,9 +116,32 @@ fn remove_if_exists(path: &Path) -> io::Result<()> {
 #[cfg(any(test, target_os = "linux"))]
 fn linux_desktop_entry(executable: &Path) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName=Photon Mail\nComment=Email client\nExec={}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+        "[Desktop Entry]\nType=Application\nName=Photon Mail\nComment=Email client\nExec={}\nIcon=photon-mail\nStartupWMClass=photon-mail\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
         desktop_exec_arg(executable)
     )
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn linux_application_entry(executable: &Path) -> String {
+    include_str!("../assets/photon-mail.desktop").replace(
+        "Exec=PhotonMail %U",
+        &format!("Exec={} %U", desktop_exec_arg(executable)),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn write_if_missing(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => file.write_all(contents),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -113,7 +184,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        desktop_exec_arg, linux_desktop_entry, macos_launch_agent, windows_startup_command,
+        desktop_exec_arg, linux_application_entry, linux_desktop_entry, macos_launch_agent,
+        windows_startup_command,
     };
 
     #[test]
@@ -124,6 +196,11 @@ mod tests {
         assert!(exec_arg.starts_with('"') && exec_arg.ends_with('"'));
         assert!(exec_arg.contains("Photon%%Mail"));
         assert!(linux_desktop_entry(executable).contains("Exec=\"C:\\\\Users"));
+        assert!(linux_desktop_entry(executable).contains("StartupWMClass=photon-mail"));
+        let application_entry = linux_application_entry(executable);
+        assert!(application_entry.contains("Exec=\"C:\\\\Users"));
+        assert!(application_entry.contains("Photon%%Mail\\\\app.exe\" %U"));
+        assert!(application_entry.contains("StartupWMClass=photon-mail"));
         assert!(
             macos_launch_agent(Path::new("/Apps/Photon & Mail.app"))
                 .contains("Photon &amp; Mail.app")

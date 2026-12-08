@@ -37,6 +37,14 @@ cd PhotonMail
 cargo run --release
 ```
 
+On Linux, manual builds need a desktop entry for the taskbar to associate the running window with its badge. Register the current build once with:
+
+```bash
+cargo run --release -- --install-desktop-entry
+```
+
+This adds a user-level `photon-mail.desktop` entry and icon only if no matching entry is already installed. Then launch Photon Mail normally; package installs already include the desktop entry.
+
 On Windows x86-64, use the MSVC toolchain explicitly if your default is GNU:
 
 ```powershell
