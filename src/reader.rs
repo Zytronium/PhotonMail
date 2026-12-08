@@ -773,8 +773,8 @@ impl Component for MailView {
                             .height(Size::fill())
                             .child(
                                 rect().padding(12.).background(DARK.panel).child(
-                                    label()
-                                        .text(String::from_utf8_lossy(source).into_owned())
+                                    SelectableText::new()
+                                        .span(String::from_utf8_lossy(source).into_owned())
                                         .color(DARK.text)
                                         .font_size(12.)
                                         .font_family("monospace"),
@@ -1208,7 +1208,7 @@ fn build_collapsed_text_body(
             rect()
                 .width(Size::fill())
                 .padding(8.)
-                .child(paragraph().span(text).color(DARK.text)),
+                .child(SelectableText::new().span(text).color(DARK.text)),
         );
     }
 
@@ -1240,8 +1240,8 @@ fn build_collapsed_text_body(
                 )
                 .child(
                     rect().width(Size::fill()).child(
-                        label()
-                            .text(text)
+                        SelectableText::new()
+                            .span(text)
                             .color(DARK.muted)
                             .font_size(12.)
                             .font_family("monospace"),
@@ -1286,7 +1286,7 @@ fn render_full_body(
         rect()
             .width(Size::fill())
             .padding(8.)
-            .child(paragraph().span(text).color(DARK.text))
+            .child(SelectableText::new().span(text).color(DARK.text))
             .into()
     }
 }

@@ -81,6 +81,7 @@ pub(crate) struct BlitzState {
 impl BlitzState {
     pub fn new(
         wake: UnboundedSender<()>,
+        clipboard: UnboundedSender<String>,
         navigate: UnboundedSender<String>,
         fetch: UnboundedSender<FetchRequest>,
         resource_cache: ResourceCache,
@@ -103,6 +104,7 @@ impl BlitzState {
         let worker_redraw = redraw.clone();
         let worker_paint_pending = paint_pending.clone();
         let worker_wake = wake.clone();
+        let worker_clipboard = clipboard.clone();
         let worker_gif_animations = gif_animations.clone();
 
         if let Err(error) = thread::Builder::new()
@@ -110,6 +112,7 @@ impl BlitzState {
             .spawn(move || {
                 let mut document = BlitzDocumentState::new(
                     worker_wake.clone(),
+                    worker_clipboard,
                     navigate,
                     fetch,
                     resource_cache,
@@ -353,6 +356,7 @@ struct BlitzDocumentState {
 impl BlitzDocumentState {
     pub fn new(
         wake: UnboundedSender<()>,
+        clipboard: UnboundedSender<String>,
         navigate: UnboundedSender<String>,
         fetch: UnboundedSender<FetchRequest>,
         resource_cache: ResourceCache,
@@ -365,6 +369,7 @@ impl BlitzDocumentState {
         let shell_provider: Arc<dyn ShellProvider> = Arc::new(FreyaShellProvider {
             redraw: redraw.clone(),
             wake,
+            clipboard,
         });
         Self {
             document: None,
@@ -820,11 +825,13 @@ mod tests {
     #[test]
     fn remote_content_policy_loads_only_consented_images_and_survives_reload() {
         let (wake, _) = unbounded();
+        let (clipboard, _) = unbounded();
         let (navigate, _) = unbounded();
         let (fetch, _) = unbounded();
         let (anchor_tx, _) = unbounded();
         let mut state = BlitzDocumentState::new(
             wake,
+            clipboard,
             navigate,
             fetch,
             ResourceCache::default(),
@@ -878,11 +885,13 @@ mod tests {
     #[test]
     fn gif_frames_update_only_images_with_the_matching_source() {
         let (wake, _) = unbounded();
+        let (clipboard, _) = unbounded();
         let (navigate, _) = unbounded();
         let (fetch, _) = unbounded();
         let (anchor_tx, _) = unbounded();
         let mut state = BlitzDocumentState::new(
             wake,
+            clipboard,
             navigate,
             fetch,
             ResourceCache::default(),
@@ -954,12 +963,14 @@ mod tests {
     #[test]
     fn loading_a_document_does_not_wait_for_renderer_work() {
         let (wake, _) = unbounded();
+        let (clipboard, _) = unbounded();
         let (navigate, _) = unbounded();
         let (fetch, _) = unbounded();
         let (anchor_tx, _) = unbounded();
         let (cursor_tx, _) = unbounded();
         let state = BlitzState::new(
             wake,
+            clipboard,
             navigate,
             fetch,
             ResourceCache::default(),

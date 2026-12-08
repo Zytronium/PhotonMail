@@ -1,5 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
+use freya_clipboard::prelude::Clipboard;
 use freya_core::prelude::*;
 use futures_lite::StreamExt;
 
@@ -86,9 +87,11 @@ impl Component for HtmlViewer {
                 futures_channel::mpsc::unbounded::<Option<crate::handle::AnchorRect>>();
             let (cursor_tx, mut cursor_rx) =
                 futures_channel::mpsc::unbounded::<Option<cursor_icon::CursorIcon>>();
+            let (clipboard_tx, mut clipboard_rx) = futures_channel::mpsc::unbounded::<String>();
 
             let state = Rc::new(RefCell::new(BlitzState::new(
                 wake_tx,
+                clipboard_tx,
                 nav_tx,
                 fetch_tx,
                 resource_cache.clone(),
@@ -112,6 +115,14 @@ impl Component for HtmlViewer {
             spawn(async move {
                 while let Some(cursor) = cursor_rx.next().await {
                     update_cursor(cursor);
+                }
+            });
+
+            spawn(async move {
+                while let Some(text) = clipboard_rx.next().await {
+                    if let Err(error) = Clipboard::set(text) {
+                        tracing::warn!("Failed to copy HTML selection to clipboard: {error:?}");
+                    }
                 }
             });
 

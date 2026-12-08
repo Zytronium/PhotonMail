@@ -12,7 +12,7 @@ use std::{
 use blitz_traits::{
     navigation::{NavigationOptions, NavigationProvider},
     net::{Bytes, NetHandler, NetProvider, Request},
-    shell::ShellProvider,
+    shell::{ClipboardError, ShellProvider},
 };
 use futures_channel::mpsc::UnboundedSender;
 use gif::{DecodeOptions, Repeat};
@@ -305,6 +305,7 @@ fn frame_delay(frame: &image::Frame) -> Duration {
 pub(crate) struct FreyaShellProvider {
     pub redraw: Arc<AtomicBool>,
     pub wake: UnboundedSender<()>,
+    pub clipboard: UnboundedSender<String>,
 }
 
 impl ShellProvider for FreyaShellProvider {
@@ -312,6 +313,12 @@ impl ShellProvider for FreyaShellProvider {
         if !self.redraw.swap(true, Ordering::AcqRel) {
             let _ = self.wake.unbounded_send(());
         }
+    }
+
+    fn set_clipboard_text(&self, text: String) -> Result<(), ClipboardError> {
+        self.clipboard
+            .unbounded_send(text)
+            .map_err(|_| ClipboardError)
     }
 }
 
@@ -327,10 +334,12 @@ mod redraw_tests {
     #[test]
     fn redraw_requests_are_coalesced_until_the_ui_consumes_redraw() {
         let (wake, mut wakes) = unbounded();
+        let (clipboard, _) = unbounded();
         let redraw = Arc::new(AtomicBool::new(false));
         let provider = FreyaShellProvider {
             redraw: redraw.clone(),
             wake,
+            clipboard,
         };
 
         provider.request_redraw();
@@ -343,6 +352,25 @@ mod redraw_tests {
         redraw.store(false, std::sync::atomic::Ordering::Release);
         provider.request_redraw();
         assert!(wakes.try_recv().is_ok());
+    }
+
+    #[test]
+    fn selected_text_is_queued_for_the_ui_clipboard() {
+        let (wake, _) = unbounded();
+        let (clipboard, mut clipboard_text) = unbounded();
+        let provider = FreyaShellProvider {
+            redraw: Arc::new(AtomicBool::new(false)),
+            wake,
+            clipboard,
+        };
+
+        assert!(
+            provider
+                .set_clipboard_text("selected email text".to_string())
+                .is_ok()
+        );
+
+        assert_eq!(clipboard_text.try_recv().unwrap(), "selected email text");
     }
 }
 
