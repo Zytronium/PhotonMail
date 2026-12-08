@@ -10,8 +10,8 @@ use crate::{
     html_viewer::SecureHtmlViewer,
     icons::{
         BOLD, CHECK, CHEVRON_DOWN, CHEVRON_LEFT, CLOSE, CODE, DISK, HEADING_1, HEADING_2,
-        HEADING_3, HEADING_4, HEADING_5, HEADING_6, IMAGE, ITALIC, LINK, LIST, LIST_ORDERED, QUOTE,
-        SEND, STRIKETHROUGH, UNDERLINE,
+        HEADING_3, HEADING_4, HEADING_5, HEADING_6, IMAGE, ITALIC, LINK, LIST, LIST_ORDERED,
+        PAPERCLIP, QUOTE, SEND, STRIKETHROUGH, UNDERLINE,
     },
     mail::formatting::{
         append_header, clean_header_value, encode_mime_parameter, encode_unstructured_header,
@@ -99,6 +99,48 @@ fn missing_image(images: &[(char, String)]) -> Option<String> {
         })
 }
 
+#[derive(Clone, PartialEq)]
+struct ComposeAttachment {
+    name: String,
+    content_type: String,
+    data: Vec<u8>,
+}
+
+fn compose_attachment_from_path(path: &Path) -> Result<ComposeAttachment, std::io::Error> {
+    let data = std::fs::read(path)?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "attachment".to_string());
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let content_type = match extension.as_str() {
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => image_content_type(&extension),
+    };
+    Ok(ComposeAttachment {
+        name,
+        content_type: content_type.to_string(),
+        data,
+    })
+}
+
 fn build_raw_message(
     from_header: &str,
     from_email: &str,
@@ -110,6 +152,7 @@ fn build_raw_message(
     formats: &[FormatFlags],
     links: &[String],
     images: &[(char, String)],
+    attachments: &[ComposeAttachment],
     forwarded_html: Option<&str>,
     forwarded_plain: Option<&str>,
     threading: Option<&ComposePreThreading>,
@@ -137,6 +180,7 @@ fn build_raw_message(
 
     let boundary = generate_mime_boundary("alt");
     let boundary_related = generate_mime_boundary("related");
+    let boundary_mixed = generate_mime_boundary("mixed");
     let mut raw = String::new();
     if !from_header.is_empty() {
         append_header(&mut raw, "From", from_header);
@@ -188,12 +232,24 @@ fn build_raw_message(
     append_header(&mut raw, "MIME-Version", "1.0");
 
     let has_images = !images.is_empty();
-    append_header(
-        &mut raw,
-        "Content-Type",
-        &format!("multipart/alternative; boundary=\"{boundary}\""),
-    );
+    let has_attachments = !attachments.is_empty();
+    let root_content_type = if has_attachments {
+        format!("multipart/mixed; boundary=\"{boundary_mixed}\"")
+    } else {
+        format!("multipart/alternative; boundary=\"{boundary}\"")
+    };
+    append_header(&mut raw, "Content-Type", &root_content_type);
     raw.push_str("\r\n");
+
+    if has_attachments {
+        raw.push_str(&format!("--{boundary_mixed}\r\n"));
+        append_header(
+            &mut raw,
+            "Content-Type",
+            &format!("multipart/alternative; boundary=\"{boundary}\""),
+        );
+        raw.push_str("\r\n");
+    }
 
     raw.push_str(&format!("--{boundary}\r\n"));
     append_header(&mut raw, "Content-Type", "text/plain; charset=UTF-8");
@@ -265,6 +321,37 @@ fn build_raw_message(
     }
 
     raw.push_str(&format!("--{boundary}--\r\n"));
+    for attachment in attachments {
+        let filename = encode_mime_parameter(&clean_header_value(&attachment.name));
+        let content_type = clean_header_value(&attachment.content_type);
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&attachment.data);
+        if has_attachments {
+            raw.push_str(&format!("--{boundary_mixed}\r\n"));
+        }
+        append_header(
+            &mut raw,
+            "Content-Type",
+            &format!("{content_type}; name*=UTF-8''{filename}"),
+        );
+        append_header(&mut raw, "Content-Transfer-Encoding", "base64");
+        append_header(
+            &mut raw,
+            "Content-Disposition",
+            &format!("attachment; filename*=UTF-8''{filename}"),
+        );
+        raw.push_str("\r\n");
+        for chunk in encoded.as_bytes().chunks(76) {
+            raw.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+            raw.push_str("\r\n");
+        }
+        if attachment.data.is_empty() {
+            raw.push_str("\r\n");
+        }
+    }
+    if has_attachments {
+        raw.push_str(&format!("--{boundary_mixed}--\r\n"));
+    }
     raw
 }
 
@@ -686,6 +773,44 @@ impl Component for ComposePane {
                 0
             }
         });
+        let mut attachments: State<Vec<ComposeAttachment>> = use_state(Vec::new);
+        let mut attachments_initialized =
+            use_state(|| draft_info.is_none() || compose_pre.is_some());
+        if let Some((account, folder, uid)) = draft_info
+            && !*attachments_initialized.read()
+        {
+            let draft_attachments = {
+                let store = state.store.read();
+                store
+                    .mails
+                    .iter()
+                    .find(|mail| {
+                        mail.account == account
+                            && mail.folder == folder
+                            && mail.uid == uid
+                            && !mail.removed
+                    })
+                    .and_then(|mail| {
+                        matches!(mail.body, crate::model::BodyState::Loaded { .. }).then(|| {
+                            mail.attachments
+                                .iter()
+                                .filter(|attachment| attachment.content_id.is_none())
+                                .filter_map(|attachment| {
+                                    Some(ComposeAttachment {
+                                        name: attachment.name.clone(),
+                                        content_type: attachment.content_type.clone(),
+                                        data: attachment.data.clone()?,
+                                    })
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+            };
+            if let Some(draft_attachments) = draft_attachments {
+                attachments.set(draft_attachments);
+                attachments_initialized.set(true);
+            }
+        }
 
         let close_on_press: EventHandler<Event<PressEventData>> = {
             let mut s = state.clone();
@@ -707,6 +832,7 @@ impl Component for ComposePane {
             let formats = formats.clone();
             let links = links.clone();
             let images = images.clone();
+            let attachments = attachments.clone();
             let selected_account = selected_account.clone();
             let threading = threading.clone();
             let forwarded_html = forwarded_html_body.clone();
@@ -725,6 +851,7 @@ impl Component for ComposePane {
                 let all_formats = formats.read().clone();
                 let all_links = links.read().clone();
                 let all_images = images.read().clone();
+                let all_attachments = attachments.read().clone();
                 if let Some(name) = missing_image(&all_images) {
                     s.store.write().set_notice(
                         format!("Couldn't read the image \"{name}\" (moved or deleted?). Remove it from the message and try again."),
@@ -766,6 +893,7 @@ impl Component for ComposePane {
                     &all_formats,
                     &all_links,
                     &all_images,
+                    &all_attachments,
                     forwarded_html_val.as_deref(),
                     forwarded_plain_val.as_deref(),
                     threading.as_ref(),
@@ -799,6 +927,7 @@ impl Component for ComposePane {
             let formats = formats.clone();
             let links = links.clone();
             let images = images.clone();
+            let attachments = attachments.clone();
             let compose_key = self.compose_key.clone();
             let selected_account = selected_account.clone();
             let threading = threading.clone();
@@ -816,6 +945,7 @@ impl Component for ComposePane {
                 let all_formats = formats.read().clone();
                 let all_links = links.read().clone();
                 let all_images = images.read().clone();
+                let all_attachments = attachments.read().clone();
                 if let Some(name) = missing_image(&all_images) {
                     s.store.write().set_notice(
                         format!("Couldn't read the image \"{name}\" (moved or deleted?). Remove it from the message and try again."),
@@ -856,6 +986,7 @@ impl Component for ComposePane {
                     &all_formats,
                     &all_links,
                     &all_images,
+                    &all_attachments,
                     forwarded_html_val.as_deref(),
                     forwarded_plain_val.as_deref(),
                     threading.as_ref(),
@@ -1040,6 +1171,34 @@ impl Component for ComposePane {
             }
             a11y_id.request_focus();
         });
+
+        let pick_attachments_press: EventHandler<Event<PressEventData>> = {
+            let mut s = state.clone();
+            let mut selected_attachments = attachments.clone();
+            EventHandler::new(move |_| {
+                if let Some(files) = rfd::FileDialog::new()
+                    .set_title("Attach files")
+                    .pick_files()
+                {
+                    for path in files {
+                        match compose_attachment_from_path(&path) {
+                            Ok(attachment) => selected_attachments.write().push(attachment),
+                            Err(error) => {
+                                let name = path
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy())
+                                    .unwrap_or_else(|| path.as_os_str().to_string_lossy());
+                                s.store.write().set_notice(
+                                    format!("Couldn't read attachment \"{name}\": {error}"),
+                                    NoticeSeverity::Error,
+                                );
+                            }
+                        }
+                    }
+                }
+                a11y_id.request_focus();
+            })
+        };
 
         // --- Mouse handlers shared by all line paragraphs ---
         let mut line_down_blink_timeout = cursor_blink_timeout;
@@ -1449,7 +1608,58 @@ impl Component for ComposePane {
             .child(format_button(LIST_ORDERED, false, toggle_numbering))
             .child(format_button(QUOTE, false, toggle_quote))
             .child(format_button(LINK, link_active, toggle_link_bar))
-            .child(format_button(IMAGE, false, pick_images_press));
+            .child(format_button(IMAGE, false, pick_images_press))
+            .child(format_button(PAPERCLIP, false, pick_attachments_press));
+
+        let mut attachment_bar = rect()
+            .width(Size::fill())
+            .horizontal()
+            .content(Content::wrap_spacing(6.))
+            .cross_align(Alignment::Center)
+            .spacing(6.);
+        for (index, attachment) in attachments.read().iter().enumerate() {
+            let remove_attachment: EventHandler<Event<PressEventData>> = {
+                let mut attachments = attachments.clone();
+                EventHandler::new(move |_| {
+                    let mut current = attachments.write();
+                    if index < current.len() {
+                        current.remove(index);
+                    }
+                })
+            };
+            attachment_bar = attachment_bar.child(
+                rect()
+                    .width(Size::px(230.))
+                    .padding((4., 8., 4., 8.))
+                    .corner_radius(6.)
+                    .background(Fill::from(DARK.panel))
+                    .border(Border::new().fill(DARK.divider).width(1.))
+                    .horizontal()
+                    .cross_align(Alignment::Center)
+                    .spacing(6.)
+                    .child(
+                        label()
+                            .text(attachment.name.clone())
+                            .font_size(12.)
+                            .color(DARK.text)
+                            .max_lines(1),
+                    )
+                    .child(
+                        rect()
+                            .width(Size::px(18.))
+                            .height(Size::px(18.))
+                            .center()
+                            .cursor(freya::winit::window::CursorIcon::Pointer)
+                            .on_press(remove_attachment)
+                            .child(icon(CLOSE, 10., DARK.muted)),
+                    ),
+            );
+        }
+        let attachment_bar = if attachments.read().is_empty() {
+            None
+        } else {
+            Some(attachment_bar)
+        };
 
         // --- Link URL bar (shown when the Link button / Ctrl+K is used) ---
         let link_bar = if *show_link_bar.read() {
@@ -1777,6 +1987,7 @@ impl Component for ComposePane {
                 .vertical()
                 .content(Content::Flex)
                 .child(toolbar)
+                .maybe_child(attachment_bar)
                 .child(link_bar)
                 .child(editor_container)
                 .maybe_child(forwarded_preview)
@@ -1788,6 +1999,7 @@ impl Component for ComposePane {
                         .min_height(Size::fill())
                         .vertical()
                         .child(toolbar)
+                        .maybe_child(attachment_bar)
                         .child(link_bar)
                         .child(editor_container)
                         .maybe_child(forwarded_preview),
@@ -1795,7 +2007,9 @@ impl Component for ComposePane {
             )
         };
 
-        // Main container. Dropping image files anywhere on the pane embeds them at the cursor.
+        // Dropped images are embedded; other files are added as regular attachments.
+        let mut s = state.clone();
+        let mut dropped_attachments = attachments.clone();
         rect()
             .width(Size::fill())
             .height(Size::fill())
@@ -1804,10 +2018,24 @@ impl Component for ComposePane {
             .spacing(16.)
             .padding(10.)
             .on_file_drop(move |e: Event<FileEventData>| {
-                // Debug: remove this line once drag-and-drop works.
-                eprintln!("file drop: {:?}", e.file_paths);
                 for path in e.file_paths.iter() {
-                    insert_image_at_cursor(editable, formats, images, next_img, path);
+                    if is_image_file(path) {
+                        insert_image_at_cursor(editable, formats, images, next_img, path);
+                    } else {
+                        match compose_attachment_from_path(path) {
+                            Ok(attachment) => dropped_attachments.write().push(attachment),
+                            Err(error) => {
+                                let name = path
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy())
+                                    .unwrap_or_else(|| path.as_os_str().to_string_lossy());
+                                s.store.write().set_notice(
+                                    format!("Couldn't read attachment \"{name}\": {error}"),
+                                    NoticeSeverity::Error,
+                                );
+                            }
+                        }
+                    }
                 }
             })
             .child(header)
@@ -3610,6 +3838,7 @@ fn decode_data_uri(uri: &str) -> Option<(String, Vec<u8>)> {
 mod tests {
     use super::*;
     use freya::text_edit::{EditorHistory, RopeEditor, TextSelection};
+    use mail_parser::MimeHeaders;
 
     #[test]
     fn email_signature_is_appended_without_a_separator_and_blank_signatures_are_ignored() {
@@ -3844,6 +4073,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[],
                 None,
                 None,
                 Some(&threading),
@@ -3861,6 +4091,50 @@ mod tests {
             assert!(raw.contains("Content-Type: multipart/alternative;"));
             assert!(raw.contains("boundary=\""));
         }
+    }
+
+    #[test]
+    fn standard_attachments_are_serialized_as_multipart_mixed_parts() {
+        let attachment = ComposeAttachment {
+            name: "archive.bin".to_string(),
+            content_type: "application/octet-stream".to_string(),
+            data: vec![0, 1, 2, 127, 255],
+        };
+        let raw = build_raw_message(
+            "Sender <sender@example.test>",
+            "sender@example.test",
+            "recipient@example.test",
+            "",
+            "",
+            "Attachment test",
+            "Message body",
+            &[],
+            &[],
+            &[],
+            std::slice::from_ref(&attachment),
+            None,
+            None,
+            None,
+            true,
+        );
+
+        assert!(raw.contains("Content-Type: multipart/mixed;"));
+        assert!(raw.contains("Content-Disposition: attachment; filename*=UTF-8''archive.bin"));
+        let parsed = mail_parser::MessageParser::default()
+            .parse(raw.as_bytes())
+            .expect("serialized message should parse");
+        let part = parsed
+            .attachments()
+            .find(|part| part.attachment_name() == Some("archive.bin"))
+            .expect("regular attachment should be recognized");
+        let data = match &part.body {
+            mail_parser::PartType::Binary(data) | mail_parser::PartType::InlineBinary(data) => {
+                data.to_vec()
+            }
+            mail_parser::PartType::Text(text) => text.as_bytes().to_vec(),
+            _ => panic!("attachment should contain decoded data"),
+        };
+        assert_eq!(data, attachment.data);
     }
 
     #[test]

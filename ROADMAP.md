@@ -2,7 +2,6 @@
 
 Below is a **non-exhaustive** list of planned features for Photon Mail.
 
-- Attachments other than inline images
 - GitHub CI/CD workflow for packaging app for Windows, macOS, and various Linux distros
   - .exe
   - .msi
