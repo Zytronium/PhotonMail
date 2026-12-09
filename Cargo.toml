@@ -60,6 +60,7 @@ dbus = "0.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa = "0.25"
+objc = "0.2.7"
 
 [dev-dependencies]
 rand_08 = { package = "rand", version = "0.8.6" }

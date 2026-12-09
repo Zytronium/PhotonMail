@@ -201,7 +201,7 @@ fn activate_app_windows(renderer: &mut RendererContext<'_>) {
 
 fn activate_app_windows_with_token(
     renderer: &mut RendererContext<'_>,
-    activation_token: Option<String>,
+    _activation_token: Option<String>,
 ) {
     if renderer.windows.is_empty() {
         renderer.launch_window(window_config());
@@ -213,7 +213,7 @@ fn activate_app_windows_with_token(
         window.set_visible(true);
         window.request_redraw();
         #[cfg(all(unix, not(target_os = "macos")))]
-        if let Some(token) = activation_token.as_ref() {
+        if let Some(token) = _activation_token.as_ref() {
             use freya::winit::platform::startup_notify::WindowExtStartupNotify;
             let token = freya::winit::window::ActivationToken::from_raw(token.clone());
             let _ = window.activate_with_token(token);

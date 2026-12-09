@@ -26,6 +26,7 @@ dependencies = [
  "lettre",
  "mail-parser",
  "notify-rust",
+ "objc",
  "open",
  "pgp",
  "psl",

@@ -1,5 +1,8 @@
 use freya::winit::window::WindowId;
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use freya::prelude::WinitPlatformExt;
+
 #[cfg(target_os = "windows")]
 use freya::winit::platform::windows::WindowExtWindows;
 
@@ -205,8 +208,8 @@ fn draw_count_badge(image: &mut image::RgbaImage, count: usize) {
 #[cfg(target_os = "macos")]
 fn set_dock_badge(count: usize) {
     use cocoa::{
-        appkit::{NSApp, NSApplication, NSDockTile},
-        base::nil,
+        appkit::{NSApp, NSDockTile},
+        base::{id, nil},
         foundation::NSString,
     };
 
@@ -216,7 +219,8 @@ fn set_dock_badge(count: usize) {
         } else {
             NSString::alloc(nil).init_str(&count.to_string())
         };
-        NSApp().dockTile().setBadgeLabel_(label);
+        let dock_tile: id = objc::msg_send![NSApp(), dockTile];
+        dock_tile.setBadgeLabel_(label);
     }
 }
 
