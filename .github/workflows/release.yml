@@ -35,7 +35,8 @@ jobs:
       - name: Check release tag matches package version
         run: |
           VERSION="$(cargo pkgid --quiet | sed 's/.*#//')"
-          test "${RELEASE_TAG#v}" = "$VERSION"
+          TAG_VERSION="${RELEASE_TAG#PhotonMail-v}"
+          test "$TAG_VERSION" = "$VERSION"
 
       - name: Run tests
         run: cargo test --locked
@@ -210,7 +211,7 @@ jobs:
       - name: Build MSI
         shell: pwsh
         run: |
-          $version = $env:RELEASE_TAG.TrimStart('v')
+          $version = $env:RELEASE_TAG -replace '^PhotonMail-v', ''
           candle -arch x64 "-dVERSION=$version" packaging/PhotonMail.wxs -out dist/PhotonMail.wixobj
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           light -sval dist/PhotonMail.wixobj -out "dist/PhotonMail-$env:RELEASE_TAG-windows-x86_64.msi"
@@ -264,7 +265,7 @@ jobs:
           sips -z 512 512 PhotonMail-1024.png --out PhotonMail.iconset/icon_512x512.png >/dev/null
           cp PhotonMail-1024.png PhotonMail.iconset/icon_512x512@2x.png
           iconutil -c icns PhotonMail.iconset -o "Photon Mail.app/Contents/Resources/icon.icns"
-          VERSION="${RELEASE_TAG#v}"
+          VERSION="${RELEASE_TAG#PhotonMail-v}"
           cat > "Photon Mail.app/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
