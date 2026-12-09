@@ -105,9 +105,9 @@ fn doc_matches(doc: &SearchDoc, query: &str) -> bool {
         .iter()
         .any(|field| contains_ignore_case(field, query))
         || doc
-        .body
-        .as_ref()
-        .is_some_and(|body| contains_ignore_case(body, query))
+            .body
+            .as_ref()
+            .is_some_and(|body| contains_ignore_case(body, query))
 }
 
 fn build_chunk(store: &Store, candidates: &[SearchCandidate]) -> Vec<SearchDoc> {
@@ -118,10 +118,10 @@ fn build_chunk(store: &Store, candidates: &[SearchCandidate]) -> Vec<SearchDoc> 
             // it was and otherwise find it through the store's O(1) index.
             let index = if candidate.uid == 0
                 || store.mails.get(candidate.index).is_some_and(|mail| {
-                mail.account == candidate.account
-                    && mail.folder == candidate.folder
-                    && mail.uid == candidate.uid
-            }) {
+                    mail.account == candidate.account
+                        && mail.folder == candidate.folder
+                        && mail.uid == candidate.uid
+                }) {
                 candidate.index
             } else {
                 store.index_of(candidate.account, candidate.folder, candidate.uid)?
@@ -224,7 +224,7 @@ fn start_progressive_search(
             // are handed over in batches so the list isn't re-rendered for every chunk.
             if finished
                 || (!pending.is_empty()
-                && (!first_page_full || last_publish.elapsed() >= PUBLISH_EVERY))
+                    && (!first_page_full || last_publish.elapsed() >= PUBLISH_EVERY))
             {
                 let mut progress = progress.write();
                 if progress.generation != generation {
@@ -243,7 +243,7 @@ fn start_progressive_search(
             } else {
                 FIRST_PAGE_POLL
             })
-                .await;
+            .await;
         }
     });
 }
@@ -309,7 +309,10 @@ impl Component for Spinner {
             token
         });
         let active = *tick.read() % 3;
-        let mut row = rect().horizontal().cross_align(Alignment::Center).spacing(4.);
+        let mut row = rect()
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(4.);
         for i in 0..3 {
             row = row.child(dot(6., if i == active { DARK.accent } else { DARK.muted }));
         }
@@ -456,12 +459,12 @@ impl Component for MessageList {
             let v = !*s_filter.unread_only.read();
             s_filter.set_unread_only(v);
         })
-            .into();
+        .into();
 
         let all_on_press: EventHandler<Event<PressEventData>> = (move |_| {
             s_all.set_unread_only(false);
         })
-            .into();
+        .into();
 
         let selected_label = *state.selected_custom_label.read();
         let title = if let Some(label_id) = selected_label {
@@ -496,13 +499,13 @@ impl Component for MessageList {
         let select_all_on_press: EventHandler<Event<PressEventData>> = (move |_| {
             s_bulk_select.set_bulk_selection(&page_for_selection, true);
         })
-            .into();
+        .into();
         let mut s_bulk_deselect = state;
         let page_for_deselection = rows_on_page.clone();
         let deselect_all_on_press: EventHandler<Event<PressEventData>> = (move |_| {
             s_bulk_deselect.set_bulk_selection(&page_for_deselection, false);
         })
-            .into();
+        .into();
         let selection_toolbar = rect()
             .horizontal()
             .content(Content::Flex)
@@ -554,28 +557,28 @@ impl Component for MessageList {
             let archive_on_press: EventHandler<Event<PressEventData>> = (move |_| {
                 s_bulk_archive.bulk_archive(&archive_indices);
             })
-                .into();
+            .into();
 
             let mut s_bulk_spam = state;
             let spam_indices = selected_indices.clone();
             let spam_on_press: EventHandler<Event<PressEventData>> = (move |_| {
                 s_bulk_spam.bulk_spam(&spam_indices);
             })
-                .into();
+            .into();
 
             let mut s_bulk_trash = state;
             let trash_indices = selected_indices.clone();
             let trash_on_press: EventHandler<Event<PressEventData>> = (move |_| {
                 s_bulk_trash.bulk_trash(&trash_indices);
             })
-                .into();
+            .into();
 
             let mut s_bulk_read = state;
             let read_indices = selected_indices.clone();
             let read_on_press: EventHandler<Event<PressEventData>> = (move |_| {
                 s_bulk_read.bulk_set_unread(&read_indices, target_unread);
             })
-                .into();
+            .into();
 
             Some(
                 rect()
@@ -714,14 +717,14 @@ impl Component for MessageList {
                 s.clear_bulk_selection();
                 p.set(current_page.saturating_sub(1));
             })
-                .into();
+            .into();
             let next_on_press: EventHandler<Event<PressEventData>> = (move |_| {
                 let mut s = state;
                 let mut p = page;
                 s.clear_bulk_selection();
                 p.set(current_page + 1);
             })
-                .into();
+            .into();
             let pager = rect()
                 .width(Size::fill())
                 .horizontal()
@@ -1119,13 +1122,11 @@ impl Component for MessageRow {
             })
             .child(
                 // Fixed-width gutter so rows line up whether read or not.
-                rect()
-                    .width(Size::px(8.))
-                    .child(if unread {
-                        dot(8., DARK.accent)
-                    } else {
-                        rect().width(Size::px(8.)).height(Size::px(8.))
-                    }),
+                rect().width(Size::px(8.)).child(if unread {
+                    dot(8., DARK.accent)
+                } else {
+                    rect().width(Size::px(8.)).height(Size::px(8.))
+                }),
             )
             .child(
                 rect()

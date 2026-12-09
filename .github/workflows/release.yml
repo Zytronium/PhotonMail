@@ -1,0 +1,324 @@
+name: Build and publish release packages
+
+on:
+  workflow_call:
+    inputs:
+      tag_name:
+        description: Release tag to build
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag_name }}
+
+jobs:
+  test:
+    name: Test release source
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libdbus-1-dev libgl1-mesa-dev libxcursor-dev libxi-dev libxrandr-dev libx11-dev libxkbcommon-dev libwayland-dev pkg-config
+
+      - name: Check release tag matches package version
+        run: |
+          VERSION="$(cargo pkgid --quiet | sed 's/.*#//')"
+          test "${RELEASE_TAG#v}" = "$VERSION"
+
+      - name: Run tests
+        run: cargo test --locked
+
+  build-linux:
+    name: Build Linux DEB and RPM
+    runs-on: ubuntu-22.04
+    needs: test
+    steps:
+      - name: Checkout release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libdbus-1-dev libgl1-mesa-dev libxcursor-dev libxi-dev libxrandr-dev libx11-dev libxkbcommon-dev libwayland-dev pkg-config rpm
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Build DEB and RPM packages
+        run: |
+          cargo install cargo-deb --locked
+          cargo install cargo-generate-rpm --locked
+          cargo deb --no-build
+          cargo generate-rpm
+          mkdir -p dist
+          cp target/debian/*.deb "dist/PhotonMail-${RELEASE_TAG}-linux-x86_64.deb"
+          cp target/generate-rpm/*.rpm "dist/PhotonMail-${RELEASE_TAG}-linux-x86_64.rpm"
+
+      - name: Upload Linux binary for AppImage and Flatpak
+        uses: actions/upload-artifact@v4
+        with:
+          name: photon-mail-build-binary
+          path: target/release/PhotonMail
+          if-no-files-found: error
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: photon-mail-release-linux-packages
+          path: dist/*
+          if-no-files-found: error
+
+  build-appimage:
+    name: Build Linux AppImage
+    runs-on: ubuntu-22.04
+    needs: build-linux
+    steps:
+      - name: Checkout release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Download Linux binary
+        uses: actions/download-artifact@v4
+        with:
+          name: photon-mail-build-binary
+          path: target/release
+
+      - name: Make binary executable
+        run: chmod +x target/release/PhotonMail
+
+      - name: Build AppImage
+        uses: AppImageCrafters/build-appimage@v1
+        with:
+          recipe: packaging/AppImageBuilder.yml
+
+      - name: Name AppImage artifacts
+        run: |
+          mkdir -p dist
+          shopt -s nullglob
+          images=( *.AppImage )
+          test "${#images[@]}" -eq 1
+          asset="PhotonMail-${RELEASE_TAG}-linux-x86_64.AppImage"
+          mv "${images[0]}" "dist/$asset"
+          if [ -f "${images[0]}.zsync" ]; then
+            mv "${images[0]}.zsync" "dist/$asset.zsync"
+          fi
+
+      - name: Upload AppImage artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: photon-mail-release-appimage
+          path: dist/*
+          if-no-files-found: error
+
+  build-flatpak:
+    name: Build Linux Flatpak
+    runs-on: ubuntu-latest
+    needs: build-linux
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-50
+      options: --privileged
+    steps:
+      - name: Checkout release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Download Linux binary
+        uses: actions/download-artifact@v4
+        with:
+          name: photon-mail-build-binary
+          path: packaging/dist
+
+      - name: Stage Flatpak desktop icon
+        run: |
+          cp assets/icon.png packaging/dist/photon-mail.png
+          cp assets/photon-mail.desktop packaging/dist/dev.zytronium.PhotonMail.desktop
+
+      - name: Build Flatpak bundle
+        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: packaging/flatpak.yml
+          bundle: PhotonMail-${{ env.RELEASE_TAG }}-linux-x86_64.flatpak
+          cache-key: photon-mail-flatpak-gnome50
+
+      - name: Upload Flatpak bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: photon-mail-release-flatpak
+          path: PhotonMail-${{ env.RELEASE_TAG }}-linux-x86_64.flatpak
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows EXE and MSI
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - name: Checkout release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Generate Windows icon and stage EXE
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $png = [System.IO.File]::ReadAllBytes("assets/icon.png")
+          $stream = [System.IO.File]::Create("assets/icon.ico")
+          $writer = [System.IO.BinaryWriter]::new($stream)
+          $writer.Write([UInt16]0)
+          $writer.Write([UInt16]1)
+          $writer.Write([UInt16]1)
+          $writer.Write([Byte]0)
+          $writer.Write([Byte]0)
+          $writer.Write([Byte]0)
+          $writer.Write([Byte]0)
+          $writer.Write([UInt16]1)
+          $writer.Write([UInt16]32)
+          $writer.Write([UInt32]$png.Length)
+          $writer.Write([UInt32]22)
+          $writer.Write($png)
+          $writer.Dispose()
+          Copy-Item target/release/PhotonMail.exe "dist/PhotonMail-$env:RELEASE_TAG-windows-x86_64.exe"
+
+      - name: Install WiX Toolset
+        run: choco install wixtoolset --version=3.14.1 --no-progress -y
+
+      - name: Build MSI
+        shell: pwsh
+        run: |
+          $version = $env:RELEASE_TAG.TrimStart('v')
+          candle -arch x64 "-dVERSION=$version" packaging/PhotonMail.wxs -out dist/PhotonMail.wixobj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          light -sval dist/PhotonMail.wixobj -out "dist/PhotonMail-$env:RELEASE_TAG-windows-x86_64.msi"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: photon-mail-release-windows
+          path: dist/PhotonMail-*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build universal macOS DMG
+    runs-on: macos-latest
+    needs: test
+    steps:
+      - name: Checkout release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install Rust stable targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Build universal release binary
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p target/universal-macos/release
+          lipo -create -output target/universal-macos/release/PhotonMail \
+            target/aarch64-apple-darwin/release/PhotonMail \
+            target/x86_64-apple-darwin/release/PhotonMail
+
+      - name: Create app bundle and icon
+        run: |
+          mkdir -p "Photon Mail.app/Contents/MacOS" "Photon Mail.app/Contents/Resources" dist
+          cp target/universal-macos/release/PhotonMail "Photon Mail.app/Contents/MacOS/PhotonMail"
+          mkdir -p PhotonMail.iconset
+          sips -z 1024 1024 assets/icon.png --out PhotonMail-1024.png >/dev/null
+          sips -z 16 16 PhotonMail-1024.png --out PhotonMail.iconset/icon_16x16.png >/dev/null
+          sips -z 32 32 PhotonMail-1024.png --out PhotonMail.iconset/icon_16x16@2x.png >/dev/null
+          sips -z 32 32 PhotonMail-1024.png --out PhotonMail.iconset/icon_32x32.png >/dev/null
+          sips -z 64 64 PhotonMail-1024.png --out PhotonMail.iconset/icon_32x32@2x.png >/dev/null
+          sips -z 128 128 PhotonMail-1024.png --out PhotonMail.iconset/icon_128x128.png >/dev/null
+          sips -z 256 256 PhotonMail-1024.png --out PhotonMail.iconset/icon_128x128@2x.png >/dev/null
+          sips -z 256 256 PhotonMail-1024.png --out PhotonMail.iconset/icon_256x256.png >/dev/null
+          sips -z 512 512 PhotonMail-1024.png --out PhotonMail.iconset/icon_256x256@2x.png >/dev/null
+          sips -z 512 512 PhotonMail-1024.png --out PhotonMail.iconset/icon_512x512.png >/dev/null
+          cp PhotonMail-1024.png PhotonMail.iconset/icon_512x512@2x.png
+          iconutil -c icns PhotonMail.iconset -o "Photon Mail.app/Contents/Resources/icon.icns"
+          VERSION="${RELEASE_TAG#v}"
+          cat > "Photon Mail.app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>Photon Mail</string>
+            <key>CFBundleDisplayName</key><string>Photon Mail</string>
+            <key>CFBundleExecutable</key><string>PhotonMail</string>
+            <key>CFBundleIconFile</key><string>icon</string>
+            <key>CFBundleIdentifier</key><string>dev.zytronium.PhotonMail</string>
+            <key>CFBundleVersion</key><string>$VERSION</string>
+            <key>CFBundleShortVersionString</key><string>$VERSION</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>LSMinimumSystemVersion</key><string>10.15</string>
+          </dict></plist>
+          EOF
+
+      - name: Create DMG
+        run: |
+          brew install create-dmg
+          create-dmg --volname "Photon Mail" --window-pos 200 120 --window-size 660 400 \
+            --icon-size 100 --icon "Photon Mail.app" 160 185 --app-drop-link 500 185 \
+            "dist/PhotonMail-${RELEASE_TAG}-macos-universal.dmg" "Photon Mail.app"
+
+      - name: Upload macOS package
+        uses: actions/upload-artifact@v4
+        with:
+          name: photon-mail-release-macos
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  publish:
+    name: Publish release assets and checksums
+    runs-on: ubuntu-latest
+    needs: [test, build-linux, build-appimage, build-flatpak, build-windows, build-macos]
+    permissions:
+      contents: write
+    steps:
+      - name: Download package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: photon-mail-release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 manifest
+        run: |
+          cd release-assets
+          files=(*)
+          sha256sum "${files[@]}" | sort -k2 > SHA256SUMS.txt
+
+      - name: Attach packages to GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: release-assets/*
+          token: ${{ secrets.GITHUB_TOKEN }}

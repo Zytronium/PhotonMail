@@ -109,6 +109,9 @@ pub struct AppState {
     pub attachment_preview_index: State<usize>,        // Index within the mail's attachments list
     pub attachment_preview_open: State<bool>,          // Whether the preview modal is open
     pub attachment_preview_fullscreen: State<bool>,    // Whether the preview is fullscreen
+    pub update_available: State<Option<crate::updater::Update>>,
+    pub update_status: State<Option<String>>,
+    pub update_installing: State<bool>,
     pub draft_mail: State<Option<(usize, usize, u32)>>, // (account, folder, uid) of the draft being edited (None = new message)
     /// Pins the compose pane's mount key across saves. `(key, None)` = a save is pending;
     /// `(key, Some(uid))` = the save finished and `uid` is the draft's new UID. While the
@@ -271,6 +274,9 @@ pub fn use_app_state() -> AppState {
         attachment_preview_index: use_state(|| 0),
         attachment_preview_open: use_state(|| false),
         attachment_preview_fullscreen: use_state(|| false),
+        update_available: use_state(|| None),
+        update_status: use_state(|| None),
+        update_installing: use_state(|| false),
         draft_mail: use_state(|| None),
         draft_pin: use_state(|| None),
         compose_pre: use_state(|| None),
@@ -291,6 +297,15 @@ pub fn use_app_state() -> AppState {
             start_cache_load(app, writer.clone());
         }
         start_event_pump(app, cache_writer);
+        if !demo {
+            let mut update_available = app.update_available.clone();
+            let receiver = crate::updater::check_for_update_in_background();
+            spawn(async move {
+                if let Ok(Ok(Some(update))) = receiver.recv().await {
+                    update_available.set(Some(update));
+                }
+            });
+        }
     });
 
     app
@@ -449,8 +464,8 @@ fn start_event_pump(app: AppState, cache_writer: Option<CacheWriter>) {
                         pending_sends.retain(|pending| {
                             pending.account != *index
                                 && pending
-                                .draft_origin
-                                .is_none_or(|(account, _)| account != *index)
+                                    .draft_origin
+                                    .is_none_or(|(account, _)| account != *index)
                         });
                         for pending in pending_sends.iter_mut() {
                             if pending.account > *index {
@@ -496,8 +511,8 @@ fn start_event_pump(app: AppState, cache_writer: Option<CacheWriter>) {
                 let settings = app.settings.peek().clone();
                 if !*is_app_focused.read()
                     && account_id
-                    .as_deref()
-                    .is_some_and(|id| settings.notifications_for_account(id))
+                        .as_deref()
+                        .is_some_and(|id| settings.notifications_for_account(id))
                 {
                     let (summary, body) = new_mail_notification(messages);
                     let sound = settings.notification_sound;
@@ -777,8 +792,8 @@ fn mail_in_folder_view(
         && (starred_only || mail.folder == folder)
         && account.map_or(true, |a| mail.account == a)
         && (!unread_only
-        || mail.unread
-        || retained_unread_mail == Some((mail.account, mail.folder, mail.uid)))
+            || mail.unread
+            || retained_unread_mail == Some((mail.account, mail.folder, mail.uid)))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -873,9 +888,9 @@ pub(crate) fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     while i <= last_start {
         if hay[i].to_ascii_lowercase() == first
             && hay[i + 1..i + pat.len()]
-            .iter()
-            .zip(&pat[1..])
-            .all(|(h, p)| h.to_ascii_lowercase() == *p)
+                .iter()
+                .zip(&pat[1..])
+                .all(|(h, p)| h.to_ascii_lowercase() == *p)
         {
             return true;
         }
@@ -893,9 +908,9 @@ pub(crate) fn mail_matches_search_query(mail: &Mail, query: &str) -> bool {
         || contains_ignore_case(&mail.to_email, query)
         || contains_ignore_case(&mail.preview, query)
         || match &mail.body {
-        BodyState::Loaded { text, .. } => contains_ignore_case(text, query),
-        _ => false,
-    }
+            BodyState::Loaded { text, .. } => contains_ignore_case(text, query),
+            _ => false,
+        }
 }
 
 impl AppState {
@@ -1793,7 +1808,7 @@ fn show_notification_and_wait(
         "default".to_owned().into(),
         "Open Photon Mail".to_owned().into(),
     ])
-        .expect("notification action list must have string values");
+    .expect("notification action list must have string values");
     let hints = MessageItem::Array(
         MessageItemArray::new(Vec::new(), "a{sv}".into())
             .expect("empty notification hints must be a dictionary"),
@@ -1848,8 +1863,8 @@ fn show_notification_and_wait(
                 {
                     if *signal_id == notification_id
                         && is_notification_open_response(&NotificationResponse::Action(
-                        action.clone(),
-                    ))
+                            action.clone(),
+                        ))
                     {
                         let _ = notification_channels.open_tx.try_send(activation_token);
                         if let Some(target) = target {

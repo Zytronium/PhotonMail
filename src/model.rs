@@ -405,14 +405,14 @@ impl Store {
                 if let Some(&i) = self.index.get(&(account, folder, uid)) {
                     match result {
                         Ok(BodyData {
-                               content_type,
-                               text,
-                               source,
-                               preview,
-                               attachments,
-                               references,
-                               cacheable,
-                           }) => {
+                            content_type,
+                            text,
+                            source,
+                            preview,
+                            attachments,
+                            references,
+                            cacheable,
+                        }) => {
                             let body_unsubscribe_url =
                                 if cacheable && content_type == MailContentType::Html {
                                     crate::mail::parse::body_unsubscribe_url(&text)
@@ -941,11 +941,11 @@ impl Store {
                     text.len()
                         + source.len()
                         + mail
-                        .attachments
-                        .iter()
-                        .filter_map(|attachment| attachment.data.as_ref())
-                        .map(Vec::len)
-                        .sum::<usize>(),
+                            .attachments
+                            .iter()
+                            .filter_map(|attachment| attachment.data.as_ref())
+                            .map(Vec::len)
+                            .sum::<usize>(),
                 ),
                 _ => None,
             })

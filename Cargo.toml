@@ -86,6 +86,7 @@ assets = [
 packager = "Zytronium <zytronium@zytronium.dev>"
 license = "MIT"
 assets = [
+    { source = "target/release/PhotonMail", dest = "/usr/bin/PhotonMail", mode = "755" },
     { source = "assets/photon-mail.desktop", dest = "/usr/share/applications/photon-mail.desktop", mode = "644" },
     { source = "assets/icon.png", dest = "/usr/share/icons/hicolor/256x256/apps/photon-mail.png", mode = "644" },
 ]

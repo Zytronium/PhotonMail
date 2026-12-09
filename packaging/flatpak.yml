@@ -1,0 +1,32 @@
+app-id: dev.zytronium.PhotonMail
+runtime: org.gnome.Platform
+runtime-version: "50"
+sdk: org.gnome.Sdk
+command: PhotonMail
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --socket=pulseaudio
+  - --device=dri
+  - --filesystem=xdg-download
+  - --filesystem=xdg-config/PhotonMail:create
+  - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.Flatpak
+  - --talk-name=org.kde.StatusNotifierWatcher
+modules:
+  - name: photon-mail
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 PhotonMail /app/bin/PhotonMail
+      - install -Dm644 photon-mail.png /app/share/icons/hicolor/256x256/apps/photon-mail.png
+      - install -Dm644 dev.zytronium.PhotonMail.desktop /app/share/applications/dev.zytronium.PhotonMail.desktop
+    sources:
+      - type: file
+        path: dist/PhotonMail
+      - type: file
+        path: dist/photon-mail.png
+      - type: file
+        path: dist/dev.zytronium.PhotonMail.desktop

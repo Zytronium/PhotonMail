@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Photon Mail" Language="1033" Version="$(var.VERSION)" Manufacturer="Zytronium" UpgradeCode="{37afb898-31eb-4598-b006-b5fd77fee273}">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" Description="Photon Mail Installer" Manufacturer="Zytronium" />
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of Photon Mail is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="PhotonMailIcon" SourceFile="assets\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="PhotonMailIcon" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="Photon Mail" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="Photon Mail" />
+      </Directory>
+    </Directory>
+
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="PhotonMailExecutable" Guid="{da6027d6-325e-4455-9d1f-202afb58248c}" Win64="yes">
+        <File Id="PhotonMailExe" Source="target\release\PhotonMail.exe" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="PhotonMailShortcut" Guid="{9e85ef5e-2e37-4945-ad40-5ea9ac1184c5}" Win64="yes">
+        <Shortcut Id="PhotonMailStartMenuShortcut" Name="Photon Mail" Description="Browse and send email at lightspeed" Target="[INSTALLDIR]PhotonMail.exe" WorkingDirectory="INSTALLDIR" Icon="PhotonMailIcon" />
+        <RemoveFolder Id="CleanupProgramMenu" On="uninstall" />
+        <RegistryValue Root="HKLM" Key="Software\Zytronium\Photon Mail" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="ProductFeature" Title="Photon Mail" Level="1">
+      <ComponentRef Id="PhotonMailExecutable" />
+      <ComponentRef Id="PhotonMailShortcut" />
+    </Feature>
+  </Product>
+</Wix>

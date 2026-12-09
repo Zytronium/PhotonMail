@@ -26,6 +26,7 @@ mod state;
 mod taskbar_badge;
 mod theme;
 mod titlebar;
+mod updater;
 mod widgets;
 
 use freya::tray::{
@@ -272,6 +273,49 @@ fn app() -> impl IntoElement {
 
     let send_error = state.store.read().send_error.clone();
     let pending_sends = state.pending_sends.read().clone();
+    let update_available = state.update_available.read().clone();
+    let update_status = state.update_status.read().clone();
+    let update_installing = *state.update_installing.read();
+    let dismiss_update = {
+        let mut available = state.update_available.clone();
+        let mut status = state.update_status.clone();
+        EventHandler::new(move |_| {
+            available.set(None);
+            status.set(None);
+        })
+    };
+    let install_update = update_available.clone().map(|update| {
+        let mut installing = state.update_installing.clone();
+        let mut status = state.update_status.clone();
+        EventHandler::new(move |_| {
+            installing.set(true);
+            status.set(Some("Downloading update…".to_string()));
+            let mut installing = installing;
+            let mut status = status;
+            let update = update.clone();
+            let receiver = updater::download_and_install_in_background(update);
+            spawn(async move {
+                match receiver.recv().await {
+                    Ok(Ok(())) => {
+                        installing.set(false);
+                        status.set(Some(
+                            "Installer started; follow the system prompts.".to_string(),
+                        ));
+                    }
+                    Ok(Err(error)) => {
+                        installing.set(false);
+                        status.set(Some(format!("Update failed: {error}")));
+                    }
+                    Err(_) => {
+                        installing.set(false);
+                        status.set(Some(
+                            "The update installer stopped unexpectedly.".to_string(),
+                        ));
+                    }
+                }
+            });
+        })
+    });
     let dismiss_send_error = {
         let mut store = state.store.clone();
         EventHandler::new(move |_| {
@@ -403,6 +447,121 @@ fn app() -> impl IntoElement {
                         .child(LinkConfirmDialog { state }),
                 )
         }))
+        .maybe_child(
+            (update_available.is_some() || update_status.is_some()).then(|| {
+                rect()
+                    .layer(Layer::Overlay)
+                    .position(Position::new_global().top(0.).left(0.))
+                    .width(Size::window_percent(100.))
+                    .height(Size::window_percent(100.))
+                    .background(Color::from_argb(180, 0, 0, 0))
+                    .center()
+                    .child(
+                        rect()
+                            .vertical()
+                            .width(Size::px(420.))
+                            .padding(24.)
+                            .spacing(16.)
+                            .corner_radius(12.)
+                            .background(DARK.panel)
+                            .child(
+                                label()
+                                    .text("Photon Mail update available")
+                                    .color(DARK.text)
+                                    .font_size(20.),
+                            )
+                            .maybe_child(update_available.as_ref().map(|update| {
+                                rect()
+                                    .vertical()
+                                    .spacing(8.)
+                                    .child(
+                                        label()
+                                            .text(format!(
+                                                "Version {} is ready to install.",
+                                                update.version
+                                            ))
+                                            .color(DARK.text)
+                                            .font_size(14.),
+                                    )
+                                    .child(
+                                        rect()
+                                            .padding((4., 0.))
+                                            .cursor(freya::winit::window::CursorIcon::Pointer)
+                                            .on_press({
+                                                let url = update.release_url.clone();
+                                                EventHandler::new(move |_| {
+                                                    if let Err(error) = open::that(&url) {
+                                                        eprintln!(
+                                                            "Could not open release notes: {error}"
+                                                        );
+                                                    }
+                                                })
+                                            })
+                                            .child(
+                                                label()
+                                                    .text("View release notes")
+                                                    .color(DARK.accent)
+                                                    .font_size(13.),
+                                            ),
+                                    )
+                            }))
+                            .maybe_child(
+                                update_status.clone().map(|status| {
+                                    label().text(status).color(DARK.text).font_size(13.)
+                                }),
+                            )
+                            .child(
+                                rect()
+                                    .horizontal()
+                                    .spacing(12.)
+                                    .child(
+                                        rect()
+                                            .padding((8., 14.))
+                                            .corner_radius(6.)
+                                            .background(DARK.accent)
+                                            .maybe_child(update_installing.then(|| {
+                                                label()
+                                                    .text("Preparing update…")
+                                                    .color((255, 255, 255))
+                                                    .font_size(13.)
+                                            }))
+                                            .maybe_child((!update_installing).then(|| {
+                                                rect()
+                                                    .cursor(
+                                                        freya::winit::window::CursorIcon::Pointer,
+                                                    )
+                                                    .on_press(
+                                                        install_update.expect("update action"),
+                                                    )
+                                                    .child(
+                                                        label()
+                                                            .text(if update_status.is_some() {
+                                                                "Retry update"
+                                                            } else {
+                                                                "Update now"
+                                                            })
+                                                            .color((255, 255, 255))
+                                                            .font_size(13.),
+                                                    )
+                                            })),
+                                    )
+                                    .child(
+                                        rect()
+                                            .padding((8., 14.))
+                                            .corner_radius(6.)
+                                            .cursor(freya::winit::window::CursorIcon::Pointer)
+                                            .on_press(dismiss_update)
+                                            .child(
+                                                label()
+                                                    .text("Later")
+                                                    .color(DARK.text)
+                                                    .font_size(13.),
+                                            ),
+                                    ),
+                            ),
+                    )
+            }),
+        )
         .maybe_child({
             // Attachment preview overlay
             let show_preview = *state.attachment_preview_open.read();

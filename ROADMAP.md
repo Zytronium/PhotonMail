@@ -2,15 +2,7 @@
 
 Below is a **non-exhaustive** list of planned features for Photon Mail.
 
-- GitHub CI/CD workflow for packaging app for Windows, macOS, and various Linux distros
-  - .exe
-  - .msi
-  - .dmg
-  - .appimage
-  - .flatpak
-  - .rpm
-  - .deb
-- Auto-updater
+- Better email composer
 - "AMERICA MODE!!" setting
   - Rebrands app into Freagle Mail
   - Restyles app in red, white, and blue colors

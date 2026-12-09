@@ -1,0 +1,16 @@
+name: Build published release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build release packages
+    uses: ./.github/workflows/release.yml
+    with:
+      tag_name: ${{ github.event.release.tag_name }}
+    secrets: inherit
