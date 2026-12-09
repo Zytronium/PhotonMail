@@ -7,6 +7,12 @@ on:
         description: Release tag to build
         type: string
         required: true
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: Release tag to build
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -209,7 +215,7 @@ jobs:
           Copy-Item target/release/PhotonMail.exe "dist/PhotonMail-$env:RELEASE_TAG-windows-x86_64.exe"
 
       - name: Install WiX Toolset
-        run: choco install wixtoolset --version=3.14.1 --no-progress -y
+        run: choco install wixtoolset --no-progress -y
 
       - name: Build MSI
         shell: pwsh

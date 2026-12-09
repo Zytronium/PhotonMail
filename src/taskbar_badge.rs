@@ -212,6 +212,7 @@ fn set_dock_badge(count: usize) {
         base::{id, nil},
         foundation::NSString,
     };
+    use objc::sel;
 
     unsafe {
         let label = if count == 0 {
