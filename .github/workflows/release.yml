@@ -153,6 +153,9 @@ jobs:
           cp assets/icon.png packaging/dist/photon-mail.png
           cp assets/photon-mail.desktop packaging/dist/dev.zytronium.PhotonMail.desktop
 
+      - name: Make the image's Flatpak installations updatable
+        uses: tuna-os/.github/.github/actions/flatpak-copy-up@1ad6fffee8ef4ce504d6e14dc7aa7ac8318984bd
+
       - name: Build Flatpak bundle
         uses: flatpak/flatpak-github-actions/flatpak-builder@v6
         with:
